@@ -141,8 +141,14 @@ currentStateWith cleanup root = do
     mRootId <- dirIdent root
     let seed = maybe [] (:[]) mRootId
     res <- scanRelFrom cleanup seed 0 root root ign
-    sts <- mapM (statRel root) (srFiles res)
-    return (sts, srRmdir res)
+    -- 文件元信息已在扫描时顺带取到（'classifyEntry'），不再逐条重查
+    return (map toFS (srFiles res), srRmdir res)
+  where
+    toFS (relPath, fs) =
+        FileState (fromIntegral (fileSize fs))
+                  (posixSecondsToUTCTime (realToFrac (modificationTime fs)))
+                  (fromIntegral (fileMode fs) .&. 0o7777)
+                  relPath
 
 -- ============================================================================
 -- 扫描：文件阶段
@@ -177,26 +183,33 @@ data EntryKind
     deriving (Eq, Show)
 
 -- | 分类一个条目。@depth@ = 距同步根的层数（根的直接子项为 1）
-classifyEntry :: Int -> FilePath -> IO EntryKind
+--
+--   第二个返回值是该条目**最终应当使用的 stat 结果**（@Nothing@ 表示不是文件）：
+--   * 'FileEntry'     —— lstat 结果本身就是对的（普通文件，非链接）；
+--   * 'LinkToFileEntry' —— Linux 上 getFileStatus 跟随后的结果。
+--
+--   为什么要返回它：这些值内核刚刚已经算好了，丢掉再叫 'statRel' 重传一次
+--   就是每个文件多一次系统调用。扫描 2 万文件时那是 2 万次白跑的 lstat。
+classifyEntry :: Int -> FilePath -> IO (EntryKind, Maybe FileStatus)
 classifyEntry depth path = do
     lst <- (try (getSymbolicLinkStatus path) :: IO (Either IOException FileStatus))
     case lst of
-        Left _ -> return SkipEntry
+        Left _ -> return (SkipEntry, Nothing)
         Right st
             | isSymbolicLink st ->
                 if depth > 1
                     -- 深层链接：不再跟随（悬空与否都不管）
-                    then return SymlinkEntry
+                    then return (SymlinkEntry, Nothing)
                     -- 首层：看它指向什么，决定展开成目录还是文件
                     else do
                         tgt <- (try (getFileStatus path) :: IO (Either IOException FileStatus))
                         return $ case tgt of
-                            Right tg | isDirectory tg -> LinkToDirEntry
-                            Right _                   -> LinkToFileEntry
+                            Right tg | isDirectory tg -> (LinkToDirEntry, Nothing)
+                            Right tg                  -> (LinkToFileEntry, Just tg)
                             -- 悬空链接：没有内容可展开（链接阶段也不记：它在首层）
-                            Left _                    -> SkipEntry
-            | isDirectory st -> return DirEntry
-            | otherwise      -> return FileEntry
+                            Left _                    -> (SkipEntry, Nothing)
+            | isDirectory st -> return (DirEntry, Nothing)
+            | otherwise      -> return (FileEntry, Just st)
 
 -- | 一次目录递归扫描的产物
 --
@@ -207,7 +220,7 @@ classifyEntry depth path = do
 --   @srRmdir@ 里出现 @False@ 意味着"预期必然成功"没有成立 —— 那是一个信号，
 --   原样上报给主控端告警，不在这里抹掉。
 data ScanResult = ScanResult
-    { srFiles   :: [FilePath]             -- ^ 本目录及其子树里的文件（相对 root）
+    { srFiles   :: [(FilePath, FileStatus)]  -- ^ 本目录及其子树里的文件（相对 root）+ 已取到的 stat
     , srRmdir   :: [(FilePath, Bool)]     -- ^ 发起过的 rmdir：相对路径 + 是否真的删掉（深 → 浅）
     , srRemoved :: Bool                   -- ^ 本目录**自身**是否刚被删掉
     }
@@ -264,30 +277,36 @@ scanRelFrom cleanup visited depth root dir ignoreRules = do
     let fullPaths  = [dir </> e | e <- visible]
     -- 本目录里的条目都在 depth+1 层
     kinds <- mapM (classifyEntry (depth + 1)) fullPaths
+    let kinds' = map fst kinds
 
     -- 将路径转为相对于 root 的形式，供 gitignore 匹配
     let relPaths = map (makeRelative root) fullPaths
     osPaths  <- mapM encodeFS relPaths
     let isDirFlag k = case k of
             DirEntry -> True; LinkToDirEntry -> True; _ -> False
-        ignored  = zipWith (ignores ignoreRules) osPaths (map isDirFlag kinds)
+        ignored  = zipWith (ignores ignoreRules) osPaths (map isDirFlag kinds')
         -- 留在盘上的条目：被 ignore 的条目、悬空节点（'SkipEntry'）、**深层链接**。
         -- 只要还剩一条，本目录就永远不空 —— 这也是"不误删"的根据。
         -- 深层链接必须算占位：只含链接的目录若被判空，rmdir 会把用户的链接删掉。
         -- （第一层的链接不在此列：它们会被展开，不留在盘上。）
-        staying  = [ fp | (fp, k, ign) <- zip3 fullPaths kinds ignored
+        staying  = [ fp | (fp, k, ign) <- zip3 fullPaths kinds' ignored
                         , k == SkipEntry || k == SymlinkEntry || ign ]
-        kept     = [ (fp, k) | (fp, k, ign) <- zip3 fullPaths kinds ignored
+        kept     = [ (fp, k) | (fp, k, ign) <- zip3 fullPaths kinds' ignored
                              , k /= SkipEntry, k /= SymlinkEntry, not ign ]
 
     let dirs  = [ d | (d, DirEntry) <- kept ]
              ++ [ d | (d, LinkToDirEntry) <- kept ]
-        -- 链接→文件：当普通文件（'statRel' 会跟随到目标取 size/mtime）
-        files = [ f | (f, FileEntry)      <- kept ]
-             ++ [ f | (f, LinkToFileEntry) <- kept ]
+        -- 文件 → (相对路径, 已取到的 stat)。'classifyEntry' 把 lstat/stat 的结果
+        -- 一并返回了，这里直接带走；不再在 'currentStateWith' 里逐条重查。
+        -- 相对路径复用上面已算好的 relPaths，不重复调 makeRelative。
+        fileStats = [ (rel, fs)
+                    | (rel, k, (_, mfs)) <- zip3 relPaths kinds' kinds
+                    , k == FileEntry || k == LinkToFileEntry
+                    , Just fs <- [mfs] ]
+        files = map fst fileStats
 
     subs <- mapM descend dirs
-    let relFiles  = map (makeRelative root) files
+    let relFiles  = fileStats
         rmdirSub  = concatMap srRmdir subs
         -- 本目录现在空不空：没有留在盘上的条目、没有文件、且每个子目录都被删掉了
         emptyNow  = null staying && null files && all srRemoved subs
