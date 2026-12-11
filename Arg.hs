@@ -80,7 +80,7 @@ checkRoot (Remote host path) = do
 --   * 目标地址（同步根）本身不存在 → 只创建它一层，**要求其父目录已存在**；
 --     父目录不存在则报错退出，避免路径写错时凭空造出一整棵树；
 --   * 根**内部**的中间目录（同步内容的一部分）则由
---     Write.writeFileVerified 递归创建，不受此限制。
+--     Write.ensureDirChain 递归创建，不受此限制。
 --
 --   本地用 createDirectoryIfMissing False（父目录缺失即失败）；
 --   远程用 ssh mkdir（不加 -p）。

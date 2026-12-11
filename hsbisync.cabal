@@ -1,11 +1,11 @@
 cabal-version: 1.12
 
--- This file has been generated from package.yaml by hpack version 0.39.1.
+-- This file has been generated from package.yaml by hpack version 0.39.6.
 --
 -- see: https://github.com/sol/hpack
 
 name:           hsbisync
-version:        0.3.6
+version:        0.4.0
 description:    A bidirectional file sync tool written in Haskell
 homepage:       https://github.com/vincentaxhe/hsbisync#readme
 bug-reports:    https://github.com/vincentaxhe/hsbisync/issues

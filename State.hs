@@ -13,7 +13,10 @@ import System.Directory
     , listDirectory, removeDirectory, removeFile, renameFile
     )
 import System.FilePath (takeFileName, (</>), takeDirectory, dropTrailingPathSeparator)
-import System.IO (hPutStrLn, stderr)
+import System.IO
+    ( hPutStrLn, stderr, hFileSize, hSeek
+    , withBinaryFile, IOMode(ReadMode), SeekMode(AbsoluteSeek)
+    )
 import System.OsPath (encodeFS)
 import System.Posix.Files
     ( FileStatus
@@ -107,19 +110,8 @@ readIgnore root = do
         then parse <$> TIO.readFile ignoreFile
         else return emptyIgnore
 
--- | 扫描目录，返回所有文件的相对路径（深度优先）
---
---   不做隐藏文件过滤：所有文件/目录（含以 @.@ 开头的）都参与同步，
---   需要排除的条目通过 ignore 规则（@.bisync/ignore@）过滤。
---   仅在同步根目录下额外跳过工具自身状态目录 @.bisync@。
-scanFiles :: FilePath -> IO [FilePath]
-scanFiles root = do
-    ign <- readIgnore root
-    srFiles <$> scanRelFrom False [] root root ign
-
 -- | 扫描 root 目录，返回所有文件的 FileState 列表（相对路径）
 --
---   等同于 @scanFiles + statRel@。
 --   起始时用同步根自身的 (dev,ino) 播种环检测，这样 @link -> .@ 这类
 --   指回根目录的链接在第 1 层就会被切断。
 --
@@ -147,48 +139,70 @@ currentStateWith cleanup root = do
     ign <- readIgnore root
     mRootId <- dirIdent root
     let seed = maybe [] (:[]) mRootId
-    res <- scanRelFrom cleanup seed root root ign
+    res <- scanRelFrom cleanup seed 0 root root ign
     sts <- mapM (statRel root) (srFiles res)
     return (sts, srRmdir res)
 
--- | 内部递归扫描（兼容旧接口，不使用任何忽略规则）
-scanRel :: FilePath -> FilePath -> IO [FilePath]
-scanRel root dir = scanRel' root dir emptyIgnore
-
--- | 递归扫描，使用给定的 gitignore 规则过滤所有条目
---
---   不过滤隐藏文件（以 @.@ 开头的条目同样参与同步），唯一例外是同步根目录下的
---   工具状态目录 @.bisync@；其余一律交给 ignore 规则 —— 包括工具自己的临时文件：
---   扫描只看文件树的真相，要排除什么就写进 ignore（见 'Tmp'）。
-scanRel' :: FilePath -> FilePath -> Ignore -> IO [FilePath]
-scanRel' root dir ignoreRules = srFiles <$> scanRelFrom False [] root dir ignoreRules
+-- | @dir@ 相对 @root@ 的深度（相等为 0）。
+--   供需要从任意子目录起步的调用方（如 'scanRelLinks'）定初值。
+relDepth :: FilePath -> FilePath -> Int
+relDepth root dir
+    | dir == root = 0
+    | otherwise   = length (filter (== '/') (makeRelative root dir)) + 1
 
 -- ============================================================================
--- 扫描：文件阶段（跟随软链接，内容透明）
+-- 扫描：文件阶段
 -- ============================================================================
 
--- | 条目分类（文件阶段）：**完全按普通文件路径看待**
+-- | 条目分类（文件阶段）
 --
---   跟随 stat，所以指向目录的链接就是目录（进去取内容）、指向文件的链接就是文件
---   （size/mtime 取自目标、写入时穿透到目标），无需单独的"链接"分类；
---   唯一的例外是悬空链接（目标不存在）：那里没有内容可比，整条跳过
---   （链接本身仍由链接阶段负责）。
+--   判据是**相对深度**（@depth@ = 1 表示同步根的直接子项），而不是
+--   “是否在链接子树内”——后者在两端会得出相反结果：
+--   同一个 @projA/inner_link@，在源端位于链接子树内，
+--   对端却是普通目录 @projA/@ 下的第 2 层，于是被重复记录（实测踩到）。
+--   深度是两端对同一个相对路径都能一致算出的量，不会分叉。
+--
+--   * @depth == 1@（同步根直接子项）：链接要**展开** —— 指向目录的递归进去，
+--     指向文件的当普通文件。这就是 polyrepo 用法：根里放 @projA -> /src/projA@，
+--     对端得到**真实目录 + 真实文件**，而不是一个指向本地路径的链接。
+--
+--   * @depth > 1@：链接不再跟随（'SymlinkEntry'），原样复制成链接由链接阶段负责。
+--     它们“并不真实存在于同步目录中，而是一次展开的产物”。
+--
+--   为什么不无限制展开：多个链接指向同一文件时，同一份内容会被当成
+--   多个文件反复扫描、反复同步；而且写入会穿透到链接目标
+--   （可能在同步根之外，实测出现过无提示改写根外文件）。
+--   **只展开同步根的第一层**，再往下不蔓开。
 data EntryKind
-    = SkipEntry   -- ^ 悬空链接 / 扫描期间消失：整条跳过
-    | DirEntry    -- ^ 目录：递归进去取内容（目录自身不记条目）
-    | FileEntry   -- ^ 文件：记为条目（size/mtime 取自跟随后的目标）
+    = SkipEntry        -- ^ 悬空节点 / 扫描期间消失：整条跳过
+    | LinkToDirEntry   -- ^ 首层链接→目录：展开（递归进去）
+    | LinkToFileEntry  -- ^ 首层链接→文件：当普通文件（读目标内容）
+    | SymlinkEntry     -- ^ 深层链接：不跟随，交给链接阶段
+    | DirEntry         -- ^ 真实目录：递归进去取内容（目录自身不记条目）
+    | FileEntry        -- ^ 真实文件：记为条目
     deriving (Eq, Show)
 
-classifyEntry :: FilePath -> IO EntryKind
-classifyEntry path = do
+-- | 分类一个条目。@depth@ = 距同步根的层数（根的直接子项为 1）
+classifyEntry :: Int -> FilePath -> IO EntryKind
+classifyEntry depth path = do
     lst <- (try (getSymbolicLinkStatus path) :: IO (Either IOException FileStatus))
     case lst of
         Left _ -> return SkipEntry
-        Right _ -> do
-            tgt <- (try (getFileStatus path) :: IO (Either IOException FileStatus))
-            case tgt of
-                Left _   -> return SkipEntry
-                Right tg -> return (if isDirectory tg then DirEntry else FileEntry)
+        Right st
+            | isSymbolicLink st ->
+                if depth > 1
+                    -- 深层链接：不再跟随（悬空与否都不管）
+                    then return SymlinkEntry
+                    -- 首层：看它指向什么，决定展开成目录还是文件
+                    else do
+                        tgt <- (try (getFileStatus path) :: IO (Either IOException FileStatus))
+                        return $ case tgt of
+                            Right tg | isDirectory tg -> LinkToDirEntry
+                            Right _                   -> LinkToFileEntry
+                            -- 悬空链接：没有内容可展开（链接阶段也不记：它在首层）
+                            Left _                    -> SkipEntry
+            | isDirectory st -> return DirEntry
+            | otherwise      -> return FileEntry
 
 -- | 一次目录递归扫描的产物
 --
@@ -229,47 +243,54 @@ dirIdent path = do
 
 -- | 递归扫描（文件阶段）：返回文件相对路径 + 本次顺带删掉的空目录
 --
---   软链接在这里就是普通路径（stat 跟随、读写删都穿透中间链接）；
---   悬空链接扫不到东西，diff 自然得到 Deleted / None，不做特殊处理。
---   环（@link -> .@ 这类）由 'descend' 里的祖先链 `dirIdent` 拦住。
+--   软链接按**相对深度**处理（见 'classifyEntry'）：
+--   * 第一层：展开 —— 链接→目录递归进去，链接→文件当普通文件；
+--   * 更深层：'SymlinkEntry'，整条跳过，交给链接阶段。
+--   所以扫出的文件路径，其第 1 层可能是“链接展开后”的真实内容，
+--   更深处的路径则一定不在链接上。
 --
 --   清理（@cleanup = True@）：离开一个目录时，如果它**现在**已经空无一物，就 rmdir。
---   "空"的判据是扫描时看到的全部条目 —— 除了被跟踪的文件，被 ignore 的条目和
---   悬空链接也都算占位（'staying'），所以不会误删。
+--   "空"的判据是扫描时看到的全部条目 —— 被 ignore 的条目、悬空节点和
+--   深层链接都算占位（'staying'），所以不会误删。
 --
---   清理**不特判软链接的子树**：文件阶段本就穿透中间链接（读、写、删都是），
---   清理走同一条路径才一致；否则"经链接才够得着"的空目录永远清理不到。
---
---   但**最后一段是链接时不尝试 rmdir**：那一条目录项是**链接阶段的对象**，
+--   **最后一段是链接时不尝试 rmdir**：那一条目录项是**链接阶段的对象**，
 --   清理本来就不该去删它（内核也会用 ENOTDIR 拒绝）。先判掉是为了不让
 --   "明知会失败还发一次" 污染下面的失败上报。
 scanRelFrom
     :: Bool                      -- ^ 是否顺带清理空目录（False = 纯只读扫描）
     -> [(DeviceID, FileID)]       -- ^ 当前路径上各级目录（解析后）的身份，用于环检测
+    -> Int                        -- ^ @dir@ 自身的深度（同步根为 0，其直接子项为 1）
     -> FilePath -> FilePath -> Ignore -> IO ScanResult
-scanRelFrom cleanup visited root dir ignoreRules = do
+scanRelFrom cleanup visited depth root dir ignoreRules = do
     entries <- listDirectory dir
     let atRoot  = dir == root
         visible = [ e | e <- entries
                       , not (atRoot && takeFileName e == ".bisync") ]
 
     let fullPaths  = [dir </> e | e <- visible]
-    kinds <- mapM classifyEntry fullPaths
+    -- 本目录里的条目都在 depth+1 层
+    kinds <- mapM (classifyEntry (depth + 1)) fullPaths
 
     -- 将路径转为相对于 root 的形式，供 gitignore 匹配
     let relPaths = map (makeRelative root) fullPaths
     osPaths  <- mapM encodeFS relPaths
-    let isDirFlag k = case k of DirEntry -> True; _ -> False
+    let isDirFlag k = case k of
+            DirEntry -> True; LinkToDirEntry -> True; _ -> False
         ignored  = zipWith (ignores ignoreRules) osPaths (map isDirFlag kinds)
-        -- 留在盘上的条目：被 ignore 的条目、悬空链接（'SkipEntry'）。
+        -- 留在盘上的条目：被 ignore 的条目、悬空节点（'SkipEntry'）、**深层链接**。
         -- 只要还剩一条，本目录就永远不空 —— 这也是"不误删"的根据。
+        -- 深层链接必须算占位：只含链接的目录若被判空，rmdir 会把用户的链接删掉。
+        -- （第一层的链接不在此列：它们会被展开，不留在盘上。）
         staying  = [ fp | (fp, k, ign) <- zip3 fullPaths kinds ignored
-                        , k == SkipEntry || ign ]
+                        , k == SkipEntry || k == SymlinkEntry || ign ]
         kept     = [ (fp, k) | (fp, k, ign) <- zip3 fullPaths kinds ignored
-                             , k /= SkipEntry, not ign ]
+                             , k /= SkipEntry, k /= SymlinkEntry, not ign ]
 
-    let dirs  = [ d | (d, DirEntry)  <- kept ]
-        files = [ f | (f, FileEntry) <- kept ]
+    let dirs  = [ d | (d, DirEntry) <- kept ]
+             ++ [ d | (d, LinkToDirEntry) <- kept ]
+        -- 链接→文件：当普通文件（'statRel' 会跟随到目标取 size/mtime）
+        files = [ f | (f, FileEntry)      <- kept ]
+             ++ [ f | (f, LinkToFileEntry) <- kept ]
 
     subs <- mapM descend dirs
     let relFiles  = map (makeRelative root) files
@@ -298,6 +319,7 @@ scanRelFrom cleanup visited root dir ignoreRules = do
         , srRemoved = removed
         }
   where
+    -- 进入子目录：深度一律 +1（与“真实目录”/“链接引入”无关）
     descend d = do
         mIdent <- dirIdent d
         case mIdent of
@@ -305,10 +327,13 @@ scanRelFrom cleanup visited root dir ignoreRules = do
                 | ident `elem` visited -> do
                     hPutStrLn stderr $ "WARNING: symlink loop skipped: " ++ d
                     return emptyScan
-                | otherwise -> scanRelFrom cleanup (ident : visited) root d ignoreRules
+                | otherwise -> scanRelFrom cleanup (ident : visited) (depth + 1) root d ignoreRules
             Nothing -> return emptyScan   -- 竞态：扫描期间消失
 
 -- | 获取单个文件的 FileState（跟随软链接：size/mtime 取自目标）
+--
+--   第一层的“链接→文件”就是靠这里的跟随取到目标内容的：
+--   相对路径仍是链接名，但 size/mtime 来自目标文件，于是对端会落成真实文件。
 statRel :: FilePath -> FilePath -> IO FileState
 statRel root relPath = do
     let fullPath = root </> relPath
@@ -324,8 +349,8 @@ statRel root relPath = do
 
 -- | 链接扫描的条目分类
 --
---   注意：指向目录的链接**不**递归进去——链接阶段只负责把链接结构弄一致，
---   链接下的内容由文件阶段（跟随链接）处理。
+--   指向目录的链接**不**递归进去：一条链接就是一个条目，不展开成内容；
+--   链接下的内容不归同步管（用户 2026-12-12 定的口径）。
 data LinkEntryKind
     = LinkEntry       -- ^ 指向文件的链接，或悬空链接：都是一条链接条目
     | LinkDirEntry    -- ^ 指向目录的链接：一条链接条目，不递归
@@ -347,10 +372,17 @@ classifyLinkEntry path = do
             | isDirectory st -> return RealDirEntry
             | otherwise      -> return OtherEntry
 
--- | 递归收集软链接（不跟随：目录链接不进入），返回相对路径
+-- | 递归收集**深层**软链接，返回相对路径
 --
 --   与文件阶段同口径：跳过根目录下的 @.bisync@、按 ignore 规则过滤
 --   （目录链接按"目录"参与匹配，使 @dir/@ 这类规则能命中）。
+--
+--   **第一层的链接不记录**：它们会被文件阶段**展开**成真实目录/文件
+--   （polyrepo 用法）。若在这里也当链接同步，对端会先建出一个链接，
+--   文件阶段再往 @链接/子路径@ 写时会穿透回源端——实测过的真实故障路径。
+--
+--   但**要递归进入**第一层的目录链接：里面的链接（更深层）要原样同步成链接。
+--   判据与文件阶段一致：只看相对深度，不看"在不在链接子树内"（后者两端会分叉）。
 --
 --   第一个参数是"链接表模式"：
 --     * @Nothing@      —— 普通仓库：用 lstat 判断是不是链接；
@@ -370,28 +402,74 @@ scanRelLinks (Just tbl) root _ ignoreRules = do
         ignored = zipWith (ignores ignoreRules) osPaths (map isDirFlag kinds)
     return [ n | (n, ign) <- zip names ignored, not ign ]
 
-scanRelLinks Nothing root dir ignoreRules = do
-    entries <- listDirectory dir
-    let atRoot  = dir == root
-        visible = [ e | e <- entries
-                      , not (atRoot && takeFileName e == ".bisync") ]
+scanRelLinks Nothing root dir0 ignoreRules0 = go (relDepth root dir0) dir0 ignoreRules0
+  where
+    -- @depth@ = @dir@ 自身的深度（同步根为 0），与文件阶段 'classifyEntry' 同一口径
+    go depth dir ignoreRules = do
+        entries <- listDirectory dir
+        let atRoot  = dir == root
+            visible = [ e | e <- entries
+                          , not (atRoot && takeFileName e == ".bisync") ]
 
-    let fullPaths = [dir </> e | e <- visible]
-    kinds <- mapM classifyLinkEntry fullPaths
+        let fullPaths = [dir </> e | e <- visible]
+        kinds <- mapM classifyLinkEntry fullPaths
 
-    let relPaths = map (makeRelative root) fullPaths
-    osPaths <- mapM encodeFS relPaths
-    let isDirFlag k = case k of LinkDirEntry -> True; RealDirEntry -> True; _ -> False
-        ignored  = zipWith (ignores ignoreRules) osPaths (map isDirFlag kinds)
-        kept     = [ (fp, k)
-                   | (fp, k, ign) <- zip3 fullPaths kinds ignored
-                   , k /= OtherEntry, not ign ]
+        let relPaths = map (makeRelative root) fullPaths
+        osPaths <- mapM encodeFS relPaths
+        let isDirFlag k = case k of LinkDirEntry -> True; RealDirEntry -> True; _ -> False
+            ignored  = zipWith (ignores ignoreRules) osPaths (map isDirFlag kinds)
+            kept     = [ (fp, k)
+                       | (fp, k, ign) <- zip3 fullPaths kinds ignored
+                       , k /= OtherEntry, not ign ]
 
-    let links = [ l | (l, k) <- kept, k == LinkEntry || k == LinkDirEntry ]
-        dirs  = [ d | (d, RealDirEntry) <- kept ]
+        -- 只记录**深层**链接（@depth >= 1@ 意味着条目在 depth+1 >= 2 层）：
+        -- 首层的链接归文件阶段展开（polyrepo），在这里也记会让对端先建出链接，
+        -- 文件阶段再往里写就穿透回源端。
+        let links  = [ l | (l, k) <- kept, depth >= 1
+                        , k == LinkEntry || k == LinkDirEntry ]
+            realDirs = [ d | (d, RealDirEntry) <- kept ]
+            -- 首层的目录链接：**不记录，但递归进去**，找里面的深层链接
+            linkDirs = [ d | (d, LinkDirEntry) <- kept, depth == 0 ]
 
-    subs <- concat <$> mapM (\d -> scanRelLinks Nothing root d ignoreRules) dirs
-    return (map (makeRelative root) links ++ subs)
+        subsReal <- concat <$> mapM (\d -> go (depth + 1) d ignoreRules) realDirs
+        subsLink <- concat <$> mapM (\d -> go (depth + 1) d ignoreRules) linkDirs
+        return (map (makeRelative root) links ++ subsReal ++ subsLink)
+
+-- | 扫描同步目录中**所有真实链接**（不限深度），供 jail 转换 / 预检使用。
+--
+--   与 'scanRelLinks' 的区别：后者是**链接阶段**的口径，会跳过第一层链接
+--   （那一层归文件阶段展开）。但 jail 必须把**每一个**真实链接收进表 ——
+--   否则表建成空表，链接阶段会判它们“消失”并向对端传播删除（实测踩到：
+--   @jail: 0 link(s)@，而目录里明明有一条链接）。
+--
+--   所以这里不走 'scanRelLinks'，而是把所有 lstat 为链接的条目、连同
+--   目录链接子树里的链接全部收集起来（目录链接自身也算一条，但不进它的子树：
+--   表只需键到链接这一层）。
+scanAllRealLinks :: FilePath -> Ignore -> IO [FilePath]
+scanAllRealLinks root ignoreRules = go root
+  where
+    go dir = do
+        entries <- listDirectory dir
+        let atRoot  = dir == root
+            visible = [ e | e <- entries
+                          , not (atRoot && takeFileName e == ".bisync") ]
+
+        let fullPaths = [dir </> e | e <- visible]
+        kinds <- mapM classifyLinkEntry fullPaths
+
+        let relPaths = map (makeRelative root) fullPaths
+        osPaths <- mapM encodeFS relPaths
+        let isDirFlag k = case k of LinkDirEntry -> True; RealDirEntry -> True; _ -> False
+            ignored  = zipWith (ignores ignoreRules) osPaths (map isDirFlag kinds)
+            kept     = [ (fp, k)
+                       | (fp, k, ign) <- zip3 fullPaths kinds ignored
+                       , k /= OtherEntry, not ign ]
+
+            links    = [ l | (l, k) <- kept, k == LinkEntry || k == LinkDirEntry ]
+            realDirs = [ d | (d, RealDirEntry) <- kept ]
+
+        subs <- concat <$> mapM go realDirs
+        return (map (makeRelative root) links ++ subs)
 
 -- | 扫描同步目录中所有"可见"软链接（相对路径）
 scanLinks :: Maybe LinkTable.Table -> FilePath -> IO [FilePath]
@@ -479,7 +557,7 @@ kindFileNames LinkKind = ("link_state", "link_added", "link_deleted")
 
 -- | 取某个条目的元信息（相对路径 → FileState）
 --
---   * 文件条目：跟随软链接（内容语义）
+--   * 文件条目：用 'statRel'（第 1 层的"链接→文件"靠它跟随到目标取内容）
 --   * 链接条目：lstat（链接自身语义）
 statKindRel :: StateKind -> FilePath -> FilePath -> IO FileState
 statKindRel FileKind = statRel
@@ -568,13 +646,6 @@ lastStateKindT kind root mTag = do
         when (isJust mdels) $ removeFileSilent deletedFile
 
     return (kept, tombs)
-
--- | 兼容旧签名（文件条目）
-readLastState :: FilePath -> Maybe String -> IO [FileState]
-readLastState = readLastStateKind FileKind
-
-lastState :: FilePath -> Maybe String -> IO [FileState]
-lastState = lastStateKind FileKind
 
 -- | 读取 state/added 文件（原始字节读，回避编码问题）
 --
@@ -712,7 +783,8 @@ makeRelative root path =
 
 -- | 追加一条记录到 added / link_added（写入必须成功）
 --
---   元信息按 kind 取：文件条目跟随软链接，链接条目用 lstat。
+--   元信息按 kind 取：文件条目用 'statRel'（文件阶段扫出的路径已不含链接），
+--   链接条目用 lstat。
 appendAddedKind :: StateKind -> FilePath -> Maybe String -> FilePath -> IO ()
 appendAddedKind kind root mTag relPath = do
     let stateDir = root </> ".bisync" </> fromMaybe "" mTag
@@ -724,11 +796,7 @@ appendAddedKind kind root mTag relPath = do
     let line = T.encodeUtf8 (T.pack (show (size fs) ++ "," ++ show (posixSecs (mtime fs)) ++ ","))
             <> T.encodeUtf8 (T.pack relPath)
             <> BS.singleton 10
-    BS.appendFile addedFp line
-    -- 确认写入
-    content <- BS.readFile addedFp
-    when (not (BS.isSuffixOf line content)) $
-        error $ "appendAdded: verification failed for " ++ addedFp
+    appendLineVerified "appendAdded" addedFp line
 
 -- | 追加一条记录到 deleted / link_deleted（写入必须成功）
 appendDeletedKind :: StateKind -> FilePath -> Maybe String -> FilePath -> IO ()
@@ -738,18 +806,28 @@ appendDeletedKind kind root mTag relPath = do
         deletedFp = stateDir </> deletedName
     createDirectoryIfMissing True stateDir
     let line = T.encodeUtf8 (T.pack relPath) <> BS.singleton 10
-    BS.appendFile deletedFp line
-    -- 确认写入
-    content <- BS.readFile deletedFp
-    when (not (BS.isSuffixOf line content)) $
-        error $ "appendDeleted: verification failed for " ++ deletedFp
+    appendLineVerified "appendDeleted" deletedFp line
 
--- | 兼容旧签名（文件条目）
-appendAdded :: FilePath -> Maybe String -> FilePath -> IO ()
-appendAdded = appendAddedKind FileKind
-
-appendDeleted :: FilePath -> Maybe String -> FilePath -> IO ()
-appendDeleted = appendDeletedKind FileKind
+-- | 追加一行并**只校验刚写的这一行**（seek 到尾部读回比对）。
+--
+--   旧实现每追加一条都把整个文件读回来做 @isSuffixOf@：第 k 条要读 k 行，
+--   N 条就是 O(N²) 字节。首次同步几万条 added 之后，光校验就要读十几 GB
+--   ——用户看到的就是"统计已经打印出来，却还在等很久"。
+--   这里成本与文件已有长度无关：一次追加 + 一次 seek 回读本行。
+--
+--   写入仍走 'BS.appendFile'（内核级 O_APPEND，跨进程原子），
+--   校验另外用**只读句柄**打开 —— @AppendMode@ 的句柄不可读。
+appendLineVerified :: String -> FilePath -> BS.ByteString -> IO ()
+appendLineVerified what fp line = do
+    BS.appendFile fp line
+    let n = BS.length line
+    back <- withBinaryFile fp ReadMode $ \h -> do
+        sz <- hFileSize h
+        when (sz < fromIntegral n) $
+            error (what ++ ": verification failed for " ++ fp)
+        hSeek h AbsoluteSeek (sz - fromIntegral n)
+        BS.hGet h n
+    when (back /= line) $ error (what ++ ": verification failed for " ++ fp)
 
 -- | 刚在本端建/改了链接 @linkRel@：把本端文件状态里该链接**子树**下的基线条目作废。
 --

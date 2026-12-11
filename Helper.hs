@@ -25,7 +25,7 @@ import State
     ( FileState(..), StateKind(..)
     , appendAddedKind, appendDeletedKind
     , currentStateWith, currentLinkState, lastStateKindT
-    , linkTableOf, scanRelLinks, readIgnore
+    , linkTableOf, scanAllRealLinks, readIgnore
     , stateBuilder, discardStateUnder
     )
 import Write
@@ -360,6 +360,7 @@ cmdRecv root mTag kind req path =
                                                      (fromIntegral (BS.length content)) mt) tbl)
                             replyOk []
                     Nothing -> do
+                        -- 同步路径：不允许用链接替换真实目录
                         r <- writeLinkVerified root full content md mt expected
                         case r of
                             Right () -> do
@@ -490,7 +491,7 @@ cmdJail root = do
         then replyOk [("created", Msg.JBool False)]
         else do
             ign <- readIgnore root
-            old <- scanRelLinks Nothing root root ign
+            old <- scanAllRealLinks root ign
             if not (null old)
                 then replyErr ("jail: " ++ show (length old)
                     ++ " real symlink(s) still here; run `hsbisync jail` on that host first")

@@ -1,7 +1,6 @@
 module Write where
 
 import Control.Exception (IOException, bracket, catch, try)
-import Data.Bits ((.&.))
 import System.Directory
     ( createDirectory, createDirectoryIfMissing, doesDirectoryExist, doesFileExist
     , listDirectory, removeDirectory, removeFile, renameFile
@@ -12,7 +11,6 @@ import System.IO
     )
 import System.Posix.Files
     ( FileStatus
-    , getFileStatus, fileMode, modificationTime
     , setFileMode, setFileTimes
     , getSymbolicLinkStatus, isDirectory, isSymbolicLink
     , readSymbolicLink, createSymbolicLink, removeLink
@@ -216,37 +214,6 @@ writeRepoFile fp content = do
     BS.writeFile fp (T.encodeUtf8 (T.pack (content ++ "\n")))
 
 -- ============================================================================
--- 文件属性同步
--- ============================================================================
-
--- | 从源端获取文件属性，同步到目标端
---
---   流程：GETSTAT(src) → SETSTAT(dst)
-syncFileAttrs :: HelperHandle -> HelperHandle -> FilePath -> IO (Either String ())
-syncFileAttrs src dst filename = do
-    r <- call src (Msg.cmd "getstat" [("path", Msg.str filename)])
-    case r of
-        Left err -> return $ Left ("getstat failed: " ++ err)
-        Right v  -> case (Msg.fieldInt "mtime" v, Msg.fieldInt "mode" v) of
-            (Just mt, Just md) -> do
-                r2 <- call dst (Msg.cmd "setstat" [ ("path",  Msg.str filename)
-                                                   , ("mtime", Msg.int mt)
-                                                   , ("mode",  Msg.int md) ])
-                return $ either (Left . ("setstat failed: " ++)) (const (Right ())) r2
-            _ -> return $ Left "getstat: missing mtime/mode"
-
--- | 本地同步文件属性（不通过 helper 协议）
---
---   直接读源文件 stat，设到目标文件
-syncFileAttrsLocal :: FilePath -> FilePath -> IO ()
-syncFileAttrsLocal srcPath dstPath = do
-    fs <- getFileStatus srcPath
-    let mt   = modificationTime fs
-        mode = fileMode fs .&. 0o7777
-    setFileMode dstPath mode
-    setFileTimes dstPath mt mt
-
--- ============================================================================
 -- 文件写入（统一入口：原子写入 + 属性 + 哈希）
 -- ============================================================================
 
@@ -446,12 +413,6 @@ removeFileSafe fp = do
     exists <- doesFileExist target
     if exists then removeFile target else return ()
 
--- | 本地写入文件，确保完整落盘后同步属性（保留旧名，兼容已有调用）
---
---   已由 'writeFileAtomic' 替代，保留此别名避免大规模改动。
-writeFileLocal :: FilePath -> BS.ByteString -> IO ()
-writeFileLocal = writeFileAtomic
-
 -- ============================================================================
 -- GETIGNORE — 通过 helper 协议读取远端 ignore 元信息
 -- ============================================================================
@@ -519,14 +480,11 @@ removeLinkSafe path = do
             r <- (try (removeLink path) :: IO (Either IOException ()))
             return (either (const False) (const True) r)
 
--- | 强制移除路径上的占位节点（把真实节点替换成链接之前调用）：
+-- | 递归删除一棵目录树（**只给用户显式发起的 @unjail@ 用**）。
 --
---   * 符号链接 → unlink（不跟随，目标内容毫发无损）
---   * 普通文件 → removeFile
---   * 真实目录 → 递归整体删除（目录内部的链接只 unlink，不跟随——避免删到根外）
---   * 不存在 → 静默返回
-removeEntryForcibly :: FilePath -> IO ()
-removeEntryForcibly path = do
+--   目录内部的链接只 unlink，不跟随：避免删到根外。
+removeTreeRecursively :: FilePath -> IO ()
+removeTreeRecursively path = do
     r <- (try (getSymbolicLinkStatus path) :: IO (Either IOException FileStatus))
     case r of
         Left _ -> return ()
@@ -534,7 +492,7 @@ removeEntryForcibly path = do
             | isSymbolicLink st -> quiet (removeLink path)
             | isDirectory st -> do
                 entries <- listDirectory path
-                mapM_ (removeEntryForcibly . (path </>)) entries
+                mapM_ (removeTreeRecursively . (path </>)) entries
                 quiet (removeDirectory path)
             | otherwise -> quiet (removeFile path)
   where
@@ -546,7 +504,7 @@ removeEntryForcibly path = do
 -- | 解析路径**末端**的符号链接（父目录不动）：返回实际应当读写的目标路径。
 --
 --   为什么需要：文件阶段对"指向文件的链接"是按**指向的文件**比较的，落地时必须写到
---   目标上——writeFileVerified 用 rename(2) 提交，而 rename 替换的是**链接本身**，
+--   目标上——@commitReceived@ 用 rename(2) 提交，而 rename 替换的是**链接本身**，
 --   直接 rename 到链接名会把链接变成真实文件。链接链逐级解析，有上限保护。
 resolveLeafLink :: FilePath -> IO FilePath
 resolveLeafLink = go (0 :: Int)
@@ -568,13 +526,21 @@ resolveLeafLink = go (0 :: Int)
                             isDir <- doesDirectoryExist t'
                             if isDir then return t' else go (depth + 1) t'
 
--- | 创建/更新符号链接（先校验后落地，与 'writeFileVerified' 完全同构）：
+-- | 建/改一个符号链接（**同步路径**）。
 --
---   1. 清掉目标位置的占位节点（若是真实目录 → 整体删除：这正是"文件夹被链接取代"的落地动作）
---   2. 目标目录里建临时链接 → 设**链接自身**的 mtime（lutimes，不跟随）→ 读回指向做哈希校验
---   3. 校验通过才 rename 到目标名
+--   **不做任何“预清占位”**（用户 2026-12-12 定）：链接就是一次 @createSymbolicLink@，
+--   而且“覆盖”本身是需要慎重的事 —— 所以只区分三种情况：
 --
---   mode 参数只为与 'writeFileVerified' 保持同一签名：Linux 上链接权限恒为 0777 且不可设置
+--   * 路径不存在 → 直接建。
+--   * 已是**同名链接** → unlink 后重建。这是同一逻辑条目的“更新”（指向变了）。
+--   * 真实文件 / 真实目录 → **一律不动**，返回 @Left@ 并跳过。
+--     文件内容不丢；目录也不会被递归删（以前递归删过，实测静默删掉用户 3 个文件）。
+--
+--   用户显式发起的 @unjail@ 转换用 'replaceWithLink'（那个会清理占位）。
+--
+--   写入后读回指向做一次哈希校验（几十字节，便宜）；不符则删掉并报错。
+--
+--   @mode@ 在 Linux 上对链接无意义：链接权限恒为 0777 且不可设置
 --   （没有 lchmod，fchmodat(AT_SYMLINK_NOFOLLOW) 返回 ENOTSUP），而 setFileMode 会跟随链接
 --   改到**目标文件**的权限上，属于破坏性操作，绝对不能调用。
 writeLinkVerified
@@ -585,7 +551,26 @@ writeLinkVerified
     -> Integer        -- ^ 链接自身 mtime（epoch 秒）
     -> String         -- ^ 期望的 SHA512（指向字符串的哈希）
     -> IO (Either String ())
-writeLinkVerified root path targetBytes _mode mtime_ expectedHash = do
+writeLinkVerified = writeLinkAt False
+
+-- | 建/改一个符号链接（**@unjail@ 转换专用**）：占位节点挡路时先清理。
+--
+--   与 'writeLinkVerified' 的唯一差别：目标位置上已有真实文件/目录时，
+--   先把它删掉再建链接。这是用户**显式**发起的“把这些位置换回链接”，
+--   内容本来就会从对端重新同步。
+--
+--   同步流程永远走 'writeLinkVerified'，不会悄悄删掉对端的真实数据。
+replaceWithLink
+    :: FilePath -> FilePath -> BS.ByteString -> Int -> Integer -> String
+    -> IO (Either String ())
+replaceWithLink = writeLinkAt True
+
+-- | 两个入口的共用实现。@replace@ = 允许用链接换掉真实文件/目录。
+writeLinkAt
+    :: Bool           -- ^ 占位挡路时是清理（True）还是拒绝（False）
+    -> FilePath -> FilePath -> BS.ByteString -> Int -> Integer -> String
+    -> IO (Either String ())
+writeLinkAt replace root path targetBytes _mode mtime_ expectedHash = do
     rootExists <- doesDirectoryExist root
     if not rootExists
         then return $ Left ("sync root does not exist: " ++ root)
@@ -595,26 +580,52 @@ writeLinkVerified root path targetBytes _mode mtime_ expectedHash = do
             case mk of
                 Left e -> return $ Left e
                 Right () -> do
-                    -- 占位节点：真实目录必须整体删除，否则 rename 无法覆盖
-                    rm <- (try (removeEntryForcibly path) :: IO (Either IOException ()))
-                    case rm of
-                        Left e -> return $ Left ("cannot replace " ++ path ++ ": " ++ show e)
-                        Right () -> withTemp dir $ \tmpPath h -> do
-                            hClose h
-                            removeFile tmpPath        -- 释放占位名，改为同名符号链接
-                            createSymbolicLink (linkTargetPath targetBytes) tmpPath
-                            setSymbolicLinkTimesHiRes tmpPath
-                                (fromIntegral mtime_) (fromIntegral mtime_)
-                            back <- readLinkContent tmpPath
-                            if hashBytes back /= expectedHash
-                                then do
-                                    quiet (removeLink tmpPath)
-                                    return $ Left "verification failed before commit; target untouched"
-                                else do
-                                    renameFile tmpPath path
-                                    return $ Right ()
+                    gate <- prepareLinkSlot replace path
+                    case gate of
+                        Left e -> return $ Left e
+                        Right () -> do
+                            rl <- (try (createSymbolicLink (linkTargetPath targetBytes) path)
+                                    :: IO (Either IOException ()))
+                            case rl of
+                                Left e -> return $ Left ("cannot create symlink " ++ path
+                                                         ++ ": " ++ show e)
+                                Right () -> do
+                                    setSymbolicLinkTimesHiRes path
+                                        (fromIntegral mtime_) (fromIntegral mtime_)
+                                    back <- readLinkContent path
+                                    if hashBytes back /= expectedHash
+                                        then do
+                                            quiet (removeLink path)
+                                            return $ Left
+                                                "verification failed after write; link removed"
+                                        else return (Right ())
   where
     quiet :: IO () -> IO ()
     quiet action = action `catch` handler
     handler :: IOException -> IO ()
     handler _ = return ()
+
+-- | 为链接腾位置。
+--
+--   * 不存在 → @Right ()@（直接建）
+--   * 符号链接 → unlink（“同一个链接换个指向”，属于更新）
+--   * @replace = True@（@unjail@）→ 删除占位节点（目录整棵删，不跟随内部链接）
+--   * @replace = False@ 且是真实文件/目录 → @Left@，**不删任何东西**
+prepareLinkSlot :: Bool -> FilePath -> IO (Either String ())
+prepareLinkSlot replace path = do
+    st <- (try (getSymbolicLinkStatus path) :: IO (Either IOException FileStatus))
+    case st of
+        Left _ -> return (Right ())          -- 不存在：直接建
+        Right s
+            | isSymbolicLink s -> do
+                r <- (try (removeLink path) :: IO (Either IOException ()))
+                return $ either (Left . describe) (const (Right ())) r
+            | replace -> do
+                r <- (try (removeTreeRecursively path) :: IO (Either IOException ()))
+                return $ either (Left . describe) (const (Right ())) r
+            | otherwise ->
+                return $ Left ("refusing to overwrite " ++ path
+                               ++ " (exists and is not a symlink; left untouched)")
+  where
+    describe :: IOException -> String
+    describe e = "cannot replace " ++ path ++ ": " ++ show e

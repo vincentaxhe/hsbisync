@@ -7,7 +7,7 @@ import State (FileState(..), FileChange(..), SideState(..), sameFile, diffOneSid
 
 -- | 同步操作
 data SyncAction = Receive | Remove | Unsolvable | RecordAdd | RecordDelete
-    deriving (Show, Eq)
+    deriving (Show, Eq, Ord)
 
 -- | 单侧 diff 的**初步统计**（给输出的第 5 步用）：每种状态各多少条。
 --

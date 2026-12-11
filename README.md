@@ -163,10 +163,28 @@ SYNC PROCEDURE
      [4/6] Reading states ...
          Both ends are scanned in parallel (each filtered by the now-identical
          ignore rules) and compared with their own baseline. The scan is
-         depth-first and follows symlinks (a link to a directory is walked as a
-         directory); dangling links get no special treatment. Empty directories
-         are removed along the way with rmdir (never a recursive delete), each
-         end cleaning up its own.
+         depth-first over real directories. Symlinks are handled by relative
+         depth:
+
+           * at depth 1 (a direct child of the sync root) a link is expanded -
+             a link to a directory is walked as a real directory, a link to a
+             file is recorded as an ordinary file. This is the "bring several
+             folders into one sync root by linking them" usage: the peer gets
+             real directories and real files, not a link to a local path.
+
+           * deeper than depth 1 a link is never followed; it is replicated
+             as a link by step 3. Such entries do not really exist inside the
+             sync tree - they are artifacts of the first expansion.
+
+         The criterion is relative depth rather than "inside a link subtree",
+         because the latter would diverge between the two ends (on the source
+         the path sits under a link, on the peer it is already a plain
+         directory) and the entry would be recorded twice. Expanding only the
+         first level also avoids re-scanning and re-syncing the same target
+         once per link, and avoids writes escaping outside the sync root.
+
+         Empty directories are removed along the way with rmdir (never a
+         recursive delete), each end cleaning up its own.
 
      [5/6] Computing sync actions ...
          Comparison key = relative path + size + integer-second mtime; the mode

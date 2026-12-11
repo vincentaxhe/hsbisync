@@ -31,14 +31,14 @@ import State
     , parseStateValue, statRel, statLinkRel
     , currentStateWith, currentLinkState
     , lastStateKind, lastStateKindT, appendAddedKind, appendDeletedKind, discardStateUnder, posixSecs
-    , linkTableOf, scanRelLinks
+    , linkTableOf, scanAllRealLinks
     , profilesUnder, readIgnore
     , indexStates, dedup, sameFile
     )
 import Sync (sync, SyncAction(..), resolveConflicts, SideStats(..), sideStateLabel)
 import Write
     ( HelperHandle(..), call, readMsg, sendMsg, hGetExactly
-    , writeLinkVerified, readLinkContent
+    , writeLinkVerified, replaceWithLink, readLinkContent
     , hashBytes, hashFile, removeFileSafe, removeLinkSafe, getIgnoreRemote, setMtimeOnly
     , entryExists
     , writeRepoFile
@@ -124,7 +124,7 @@ applyRepoModes profile r1 r2 = do
                 -- 空表 + 磁盘上还有真链接 = 这些链接在链接阶段"消失"，会向
                 -- 对端传播删除。先让用户在该端跑 jail 子命令，把链接搬进表。
                 ign <- readIgnore root
-                old <- scanRelLinks Nothing root root ign
+                old <- scanAllRealLinks root ign
                 if not (null old)
                     then die $ unlines
                         [ "--jail: " ++ root ++ " still has " ++ show (length old)
@@ -144,7 +144,7 @@ applyRepoModes profile r1 r2 = do
         | (host ++ ":" ++ p) `elem` jspecs =
             -- 远端也自动建空表（走 helper 的 jail 命令，同样有“还有真链接就拒绝”的护栏）
             bracket (spawnHelper host p profile) destroyHelper $ \hh -> do
-                r <- call hh (Msg.obj [("cmd", Msg.str "jail")])
+                r <- call hh (Msg.cmd "jail" [])
                 case r of
                     Left e -> die ("--jail: " ++ host ++ ":" ++ p ++ ": " ++ e)
                     Right resp
@@ -154,7 +154,7 @@ applyRepoModes profile r1 r2 = do
                         | otherwise -> return ()
         | (host ++ ":" ++ p) `elem` uspecs =
             bracket (spawnHelper host p profile) destroyHelper $ \hh -> do
-                r <- call hh (Msg.obj [("cmd", Msg.str "unjail")])
+                r <- call hh (Msg.cmd "unjail" [])
                 case r of
                     Left e -> die ("--unjail: " ++ host ++ ":" ++ p ++ ": " ++ e)
                     Right resp
@@ -178,7 +178,7 @@ convertToJail root = do
         then putStrLn ("  already jail: " ++ LinkTable.tablePath root)
         else do
             ign  <- readIgnore root
-            rels <- scanRelLinks Nothing root root ign
+            rels <- scanAllRealLinks root ign
             entries <- mapM (mkEntry root) rels
             createDirectoryIfMissing True (root </> ".bisync")
             LinkTable.save root (Map.fromList entries)
@@ -202,8 +202,10 @@ mkEntry root rel = do
 -- | @hsbisync unjail@：把当前目录转回普通仓库。
 --
 --   表里的条目在磁盘上重建成真实链接；链接位置可能已被真实文件/目录占用
---   （jail 期间链接目标的内容就落在那里），'writeLinkVerified' 会先把占位
---   整体删掉再建链接 —— 内容不会丢：它本来就还会从对端重新同步。
+--   （jail 期间链接目标的内容就落在那里）。这是**用户显式**发起的转换，
+--   所以用 'replaceWithLink'（占位挡路时先清理再建链接）——
+--   内容不会丢：它本来就还会从对端重新同步。
+--   （同步流程走 'writeLinkVerified'，不会默默删掉对端的真实数据。）
 --
 --   同样要作废文件基线（所有 profile），否则“路径要么悬空、要么指向根外”会被算成本端删除。
 convertFromJail :: FilePath -> IO ()
@@ -223,7 +225,8 @@ convertFromJail root = do
   where
     restore _ (rel, e) = do
         let content = T.encodeUtf8 (T.pack (LinkTable.entryTarget e))
-        res <- writeLinkVerified root (root </> rel) content 0o777
+        -- unjail 是用户**显式**发起的转换：允许用链接替换真实目录占位
+        res <- replaceWithLink root (root </> rel) content 0o777
                                   (LinkTable.entryMtime e) (hashBytes content)
         case res of
             Right () -> return ()
@@ -249,6 +252,7 @@ lclLinkWrite :: FilePath -> FilePath -> BS.ByteString -> Int -> Integer -> Strin
 lclLinkWrite root relPath content md mt expected = do
     mtbl <- linkTableOf root
     case mtbl of
+        -- 同步路径：**不允许**用链接替换真实目录（拒绝并报错，绝不默默删数据）
         Nothing -> writeLinkVerified root (root </> relPath) content md mt expected
         Just tbl
             | hashBytes content /= expected ->
@@ -347,9 +351,9 @@ runSync srcKind profile root1 root2 = do
     --
     -- 返回 False = 链接结构**没**谈成（还有未消解的冲突、有动作没落地，或用户在确认处拒绝）
     -- → **不进文件阶段**。理由：文件阶段的比较键只有"相对路径 + (size,mtime)"，
-    -- 它默认两端同一路径指同一个对象；链接没对齐时这个前提不成立 —— 跟随链接扫出来
-    -- 的两份内容会被当成"同一个逻辑路径的差异"互相纠正，而落地是穿透末端链接写到
-    -- 目标上（可能是同步根之外、且是用户还没决定的那一边），等于替用户做了决定。
+    -- 它默认两端同一路径指同一个对象；链接没对齐时这个前提不成立，比较结果没有意义。
+    -- （文件阶段会展开第 1 层的链接；结构未定时同步文件可能落到用户还没决定的那一边，
+    --   所以闸门保留。）
     linksAgreed <- syncLinkPhase profile mTag mHost1 path1 mHost2 path2
     if linksAgreed
         then do
@@ -367,7 +371,7 @@ syncFilePhases
 syncFilePhases profile mTag mHost1 path1 mHost2 path2 = do
     -- 阶段 4：并行读取两端状态（各自按已统一的 ignore 过滤）
     --
-    --   悬空链接不做特殊处理：扫描跟随链接时那里自然"什么都没有"，
+    --   悬空链接不做特殊处理：它本来就归链接阶段管，文件阶段看不到它；
     --   diff 该得到 Deleted 就得到 Deleted（删除动作本身有确认关卡）。
     --   输出（用户 2026-09-22）：不统计条数 —— 想看变化看第 5 步的初步统计，
     --   这一步只留阶段标题。
@@ -530,9 +534,12 @@ verifySameSizeCandidates
     -> [(FileChange, Maybe SyncAction)]          -- ^ pairs2
     -> IO ([(FileChange, Maybe SyncAction)], [(FileChange, Maybe SyncAction)])
 verifySameSizeCandidates idx1 idx2 side1 side2 pairs1 pairs2 = do
-    let names = dedup $ [ filename fs | (Added fs _ _, Just Receive)      <- pairs1 ++ pairs2 ]
-                    ++ [ filename fs | (Conflict fs _ _, Just Unsolvable) <- pairs1 ++ pairs2 ]
-        conflictNames = Set.fromList [ filename fs | (Conflict fs _ _, _) <- pairs1 ++ pairs2 ]
+    -- 两端合并只看一次：旧写法把 @pairs1 ++ pairs2@ 在下面拼了三遍，
+    -- 每次都要把 400 万条的 spine 重走一遍。
+    let allPairs = pairs1 ++ pairs2
+        names = dedup $ [ filename fs | (Added fs _ _, Just Receive)      <- allPairs ]
+                    ++ [ filename fs | (Conflict fs _ _, Just Unsolvable) <- allPairs ]
+        conflictNames = Set.fromList [ filename fs | (Conflict fs _ _, _) <- allPairs ]
         sameSize n = case (Map.lookup n idx1, Map.lookup n idx2) of
             (Just a, Just b) -> size a == size b
             _                -> False
@@ -1468,8 +1475,14 @@ showStats which s = putStrLn $
 showActionResult
     :: [(FileChange, Maybe SyncAction)] -> [(FileChange, Maybe SyncAction)] -> IO ()
 showActionResult pairs1 pairs2 = do
-    let entries = [ (changeName fc, a) | (fc, Just a) <- pairs1 ++ pairs2 ]
-        n a = length (dedup [ f | (f, a') <- entries, a' == a ])
+    -- 一次建集、一次分桶。旧写法对 entries 做 5 次 dedup（每次一个 200 万
+    -- 元素的 String Set），光是这一步就要几分钟，而它发生在 showStats 之后
+    -- ——用户看到的就是"统计已经打出来了却还卡着"。
+    -- 去重键仍是 (名字, 动作)，与原来的逐段 dedup 同语义。
+    let uniq = Set.fromList [ (changeName fc, a) | (fc, Just a) <- pairs1 ++ pairs2 ]
+        counts = Set.foldl' (\m (_, a) -> Map.insertWith (+) a (1 :: Int) m)
+                            Map.empty uniq
+        n a = Map.findWithDefault 0 a counts
     putStrLn $ "  result: " ++ show (n Receive)       ++ " receive"
                  ++ ", "      ++ show (n Remove)         ++ " delete"
                  ++ ", "      ++ show (n Unsolvable)    ++ " conflict"
@@ -1478,13 +1491,16 @@ showActionResult pairs1 pairs2 = do
 
 showSummary :: [(FileChange, Maybe SyncAction)] -> [(FileChange, Maybe SyncAction)] -> IO ()
 showSummary pairs1 pairs2 = do
-    let add1 = [ (f, d1, d2) | (Added    fs d1 d2, Just Receive) <- pairs1, let f = filename fs ]
+    -- 清单本身**全量打印**（保持原行为）：调用方要看完整动作清单。
+    -- 这里只去掉重复的拼接：旧写法把 @pairs1 ++ pairs2@ 拼了三遍。
+    let allPairs = pairs1 ++ pairs2
+        add1 = [ (f, d1, d2) | (Added    fs d1 d2, Just Receive) <- pairs1, let f = filename fs ]
         del1 = [ (f, d1, d2) | (Del  fs d1 d2, Just Remove)  <- pairs1, let f = filename fs ]
         add2 = [ (f, d1, d2) | (Added    fs d1 d2, Just Receive) <- pairs2, let f = filename fs ]
         del2 = [ (f, d1, d2) | (Del  fs d1 d2, Just Remove)  <- pairs2, let f = filename fs ]
-        recAdds = dedup [ f | (Noop fs _ _, Just RecordAdd)    <- pairs1 ++ pairs2, let f = filename fs ]
-        recDels = dedup [ f | (Del  fs _ _, Just RecordDelete) <- pairs1 ++ pairs2, let f = filename fs ]
-        conf = dedup [ (f, d1, d2) | (Conflict fs d1 d2, Just Unsolvable) <- pairs1 ++ pairs2, let f = filename fs ]
+        recAdds = dedup [ f | (Noop fs _ _, Just RecordAdd)    <- allPairs, let f = filename fs ]
+        recDels = dedup [ f | (Del  fs _ _, Just RecordDelete) <- allPairs, let f = filename fs ]
+        conf = dedup [ (f, d1, d2) | (Conflict fs d1 d2, Just Unsolvable) <- allPairs, let f = filename fs ]
 
     when (not (null del1)) $ do
         putStrLn "\nroot1 will delete:"
@@ -1514,7 +1530,8 @@ showSummary pairs1 pairs2 = do
         putStrLn "\nConflicts (will skip):"
         forM_ conf $ \(f, d1, d2) ->
             putStrLn $ "  - " ++ f ++ "  [r1:" ++ sideStateLabel d1 ++ " r2:" ++ sideStateLabel d2 ++ "]"
-    let total = length add1 + length del1 + length add2 + length del2 + length recAdds + length recDels
+    let total = length add1 + length del1 + length add2 + length del2
+              + length recAdds + length recDels
     putStrLn $ "\nTotal: " ++ show total ++ " operations, " ++ show (length conf) ++ " conflicts"
 
 -- ============================================================================
