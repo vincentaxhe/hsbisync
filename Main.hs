@@ -24,8 +24,9 @@ import GHC.IO.Encoding (setFileSystemEncoding, setLocaleEncoding, utf8)
 import Arg (Root(..), parseRoot, parseSyncThree)
 import Exe
     ( RootSource(..), convertFromJail, convertToJail
-    , printBanner, runSync, setAutoConfirm, setJailTargets, setUnjailTargets
+    , Opts(..), runSync
     )
+import Ui (printBanner)
 import Help (showHelp)
 import Helper (runHelper)
 import State
@@ -55,11 +56,12 @@ main = do
     (args, jailSpecs, unjailSpecs) <- case splitRepoModes args0 of
         Left e  -> die e
         Right r -> return r
-    setJailTargets jailSpecs
-    setUnjailTargets unjailSpecs
     -- --no-confirm：所有确认自动答 y（脚本 / 无终端时用）
     let (syncArgs, noConfirm) = splitNoConfirm args
-    setAutoConfirm noConfirm
+        -- 命令行开关集中成一个 record，显式往下传（不再用全局 IORef）
+        opts = Opts { optJail = jailSpecs
+                    , optUnjail = unjailSpecs
+                    , optAutoConfirm = noConfirm }
     -- 每个子命令**先按参数个数**校验：数量不对就直接给出该子命令的正确用法，
     -- 多余参数也算错误（不静默忽略）。只有数量正确时才谈得上"实质性的误用"。
     case syncArgs of
@@ -74,7 +76,7 @@ main = do
         "profile" : rest   -> cmdProfile rest
         "jail" : rest     -> cmdConvert True rest
         "unjail" : rest   -> cmdConvert False rest
-        "sync" : rest      -> syncCmd rest
+        "sync" : rest      -> syncCmd opts rest
         _                  -> showHelp
 
 -- | 完整说明文在 Help.hs（单一维护点）；此处只负责分发。
@@ -165,9 +167,9 @@ cmdConvert toJail args = case args of
 -- | hsbisync sync <profile> [<root1> <root2>]
 --   一个参数：读 .bisync/<profile>/repo 获取对端地址
 --   三个参数：profile + 双端直接同步
-syncCmd :: [String] -> IO ()
-syncCmd [profile] = syncFromRepo profile
-syncCmd args@[_, _, _] = do
+syncCmd :: Opts -> [String] -> IO ()
+syncCmd opts [profile] = syncFromRepo opts profile
+syncCmd opts args@[_, _, _] = do
     -- 先把命令行解析并验完（profile 名可能非法），确认无误才打横幅：
     -- 横幅 = "同步流程已经开始" 的标志，前提都没过就看见三行 ===== 很误导
     -- （用户 2026-10-01 定）。
@@ -175,8 +177,8 @@ syncCmd args@[_, _, _] = do
     printBanner
     -- 后面全交给 runSync 的 6 步：
     -- sync prepare（目录 + 握手 + repo）→ ignore → 链接 → 状态 → 计算 → 执行
-    runSync RootsGiven profile root1 root2
-syncCmd _ = die "Usage: hsbisync sync <profile> [<root1> <root2>]"
+    runSync opts RootsGiven profile root1 root2
+syncCmd _ _ = die "Usage: hsbisync sync <profile> [<root1> <root2>]"
 
 -- ============================================================================
 -- sync (profile only) — 读 .bisync/<profile>/repo，与记录的对端同步
@@ -192,8 +194,8 @@ syncCmd _ = die "Usage: hsbisync sync <profile> [<root1> <root2>]"
 --
 --   **两个前提都在横幅之前查**（用户 2026-10-01 定）：横幅是"同步流程已开始"的标志，
 --   要等 profile 与 repo 都确认无误才打 —— 名字写错却先看到三行 ===== 很误导。
-syncFromRepo :: String -> IO ()
-syncFromRepo profile = do
+syncFromRepo :: Opts -> String -> IO ()
+syncFromRepo opts profile = do
     cwd <- getCurrentDirectory
     profDir <- requireProfileDir cwd profile           -- 前提 1：profile 存在
     let repoFile = profDir </> "repo"
@@ -208,7 +210,7 @@ syncFromRepo profile = do
     peer <- filter (not . (`elem` "\n\r")) <$> readFile repoFile
     let root1 = Local cwd          -- 当前目录，必然存在
         root2 = parseRoot peer
-    runSync RootsFromRepo profile root1 root2
+    runSync opts RootsFromRepo profile root1 root2
 
 -- | 检查 @.bisync/\<profile\>@ 目录存在，返回该目录；不存在就报错退出。
 --

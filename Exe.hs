@@ -1,10 +1,10 @@
 module Exe where
 
+import Fail (fatal)
 import Control.Concurrent.Async (concurrently)
 import Control.Exception (ErrorCall, IOException, bracket, catch, displayException, try)
 import Control.Monad (filterM, forM, forM_, unless, when)
 import Data.Char (toLower)
-import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import Data.Maybe (fromMaybe, isJust, mapMaybe)
 import qualified Data.Map as Map
 import qualified Data.Set as Set
@@ -15,7 +15,6 @@ import System.IO
     , hSetEcho, hSetBuffering, BufferMode(..)
     , hReady
     )
-import System.IO.Unsafe (unsafePerformIO)
 import System.Posix.User (getEffectiveUserName)
 import qualified Data.Text as T (pack, unpack)
 import qualified Data.Text.Encoding as T (encodeUtf8, decodeUtf8With)
@@ -25,6 +24,10 @@ import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as B8
 
 import Connect (destroyHelper, handshakeInfo, prepareRemotes, spawnHelper)
+import Ui
+    ( showPrepare, changeName, changeFS
+    , showGroupFor, CandKind(..), showRmdirResults, showStats
+    , showActionResult, showSummary )
 import qualified LinkTable
 import State
     ( FileState(..), FileChange(..), SideState(..), StateKind(..)
@@ -35,7 +38,7 @@ import State
     , profilesUnder, readIgnore
     , indexStates, dedup, sameFile
     )
-import Sync (sync, SyncAction(..), resolveConflicts, SideStats(..), sideStateLabel)
+import Sync (sync, SyncAction(..), resolveConflicts)
 import Write
     ( HelperHandle(..), call, readMsg, sendMsg, hGetExactly
     , writeLinkVerified, replaceWithLink, readLinkContent
@@ -65,38 +68,22 @@ import Arg
 data RootSource = RootsGiven | RootsFromRepo
     deriving (Eq, Show)
 
--- | 程序标题：总是最先打印（在任何检查、握手、建目录之前）
-printBanner :: IO ()
-printBanner = do
-    putStrLn "==================================="
-    putStrLn "  hsbisync - Bidirectional Sync"
-    putStrLn "==================================="
 
--- | @--jail <root>@（可重复）指定的目标端（入口读完参数后设置）
-{-# NOINLINE jailTargets #-}
-jailTargets :: IORef [String]
-jailTargets = unsafePerformIO (newIORef [])
+-- | 一次运行的命令行开关（由入口解析后显式传入）。
+--
+--   以前这三个值放在全局 IORef 里（@unsafePerformIO@），导致
+--   @askYesNo :: String -> IO Bool@ 这类签名不诚实：看上去只依赖 prompt，
+--   实际行为还取决于隐式全局状态，无法单独测试。
+--   现在全部经参数传递，数据流一目了然。
+data Opts = Opts
+    { optJail        :: [String]   -- ^ @--jail <root>@：该端确保有链接表
+    , optUnjail      :: [String]   -- ^ @--unjail <root>@：该端删掉链接表
+    , optAutoConfirm :: Bool       -- ^ @--no-confirm@：所有确认自动答 y
+    }
 
--- | 由入口设置：本轮哪几端是 jail 型仓库
-setJailTargets :: [String] -> IO ()
-setJailTargets = writeIORef jailTargets
-
--- | @--unjail <root>@（可重复）指定的目标端（入口读完参数后设置）
-{-# NOINLINE unjailTargets #-}
-unjailTargets :: IORef [String]
-unjailTargets = unsafePerformIO (newIORef [])
-
--- | 由入口设置：本轮哪几端要显式删掉链接表（转回普通仓库）
-setUnjailTargets :: [String] -> IO ()
-setUnjailTargets = writeIORef unjailTargets
-
--- | @--no-confirm@：所有确认处自动答 y（脚本 / 无终端时用）
-{-# NOINLINE autoConfirm #-}
-autoConfirm :: IORef Bool
-autoConfirm = unsafePerformIO (newIORef False)
-
-setAutoConfirm :: Bool -> IO ()
-setAutoConfirm = writeIORef autoConfirm
+-- | 默认：什么都不指定（正常确认、不动链接表）
+defaultOpts :: Opts
+defaultOpts = Opts [] [] False
 
 -- | 按 @--jail@ / @--unjail@ 对指定端**只动 link_table.json**：
 --   @--jail@ 确保它存在（空表；已存在则不动），@--unjail@ 确保它不存在（没有则不动）。
@@ -104,10 +91,10 @@ setAutoConfirm = writeIORef autoConfirm
 --   两者都不搬链接、不做任何转换 —— 转换用子命令 @jail@ / @unjail@；
 --   也不在当前列表里的端完全不动（不保证表存在与否）。
 --   之后链接阶段会自动按“表在不在”选择口径。
-applyRepoModes :: String -> Root -> Root -> IO ()
-applyRepoModes profile r1 r2 = do
-    jspecs <- readIORef jailTargets
-    uspecs <- readIORef unjailTargets
+applyRepoModes :: Opts -> String -> Root -> Root -> IO ()
+applyRepoModes opts profile r1 r2 = do
+    let jspecs = optJail opts
+        uspecs = optUnjail opts
     let names = map rootText [r1, r2]
     case [ s | s <- jspecs ++ uspecs, s `notElem` names ] of
         (bad:_) -> die ("--jail/--unjail must name one of the two roots; got: " ++ bad)
@@ -296,8 +283,8 @@ targetText = T.unpack . T.decodeUtf8With TEE.lenientDecode
 --   第 1 步、把目录放第 2 步，等于要求"先握手、后建目录"，依赖是反的。
 --
 --   走到第 2 步时保证：两个同步目录一定存在（第 1 步要么建了、要么查了）。
-runSync :: RootSource -> String -> Root -> Root -> IO ()
-runSync srcKind profile root1 root2 = do
+runSync :: Opts -> RootSource -> String -> Root -> Root -> IO ()
+runSync opts srcKind profile root1 root2 = do
     let (mHost1, path1) = case root1 of Local p -> (Nothing, p); Remote h p -> (Just h, p)
         (mHost2, path2) = case root2 of Local p -> (Nothing, p); Remote h p -> (Just h, p)
         mTag = Just profile
@@ -331,7 +318,7 @@ runSync srcKind profile root1 root2 = do
     -- --jail <root>：决定本次哪端是 jail（存在即模式；不带开关的本地端默认普通）
     --   放在目录检查之后：否则 createDirectoryIfMissing True 会顺手把缺失的同步根
     --   建出来，绕过"只建一层"与"免参模式只查不建"的约定。
-    applyRepoModes profile root1 root2
+    applyRepoModes opts profile root1 root2
     prepareRemotes profile [root1, root2]
     handshakes <- handshakeInfo [root1, root2]
     repos <- case srcKind of
@@ -354,10 +341,10 @@ runSync srcKind profile root1 root2 = do
     -- 它默认两端同一路径指同一个对象；链接没对齐时这个前提不成立，比较结果没有意义。
     -- （文件阶段会展开第 1 层的链接；结构未定时同步文件可能落到用户还没决定的那一边，
     --   所以闸门保留。）
-    linksAgreed <- syncLinkPhase profile mTag mHost1 path1 mHost2 path2
+    linksAgreed <- syncLinkPhase opts profile mTag mHost1 path1 mHost2 path2
     if linksAgreed
         then do
-            syncFilePhases profile mTag mHost1 path1 mHost2 path2
+            syncFilePhases opts profile mTag mHost1 path1 mHost2 path2
             putStrLn "\nSync complete."
         else
             putStrLn "\nSymlinks not in sync; stopping before the file phase."
@@ -367,8 +354,8 @@ runSync srcKind profile root1 root2 = do
 --   **前提：两端链接结构已一致**（由 'syncLinkPhase' 把关）。链接没对齐时这里的
 --   一切比较都失去依据 —— 见 'runSync' 阶段 3 的注释。
 syncFilePhases
-    :: String -> Maybe String -> Maybe String -> FilePath -> Maybe String -> FilePath -> IO ()
-syncFilePhases profile mTag mHost1 path1 mHost2 path2 = do
+    :: Opts -> String -> Maybe String -> Maybe String -> FilePath -> Maybe String -> FilePath -> IO ()
+syncFilePhases opts profile mTag mHost1 path1 mHost2 path2 = do
     -- 阶段 4：并行读取两端状态（各自按已统一的 ignore 过滤）
     --
     --   悬空链接不做特殊处理：它本来就归链接阶段管，文件阶段看不到它；
@@ -421,7 +408,7 @@ syncFilePhases profile mTag mHost1 path1 mHost2 path2 = do
                 -- 只剩冲突时没有任何要执行的东西（'execute' 对冲突本就是空操作）
                 -- → 不用确认，直接跑到底退出（用户 2026-09-23 定）。
                 yes <- if hasApplicableAction pairs1'' pairs2''
-                           then askYesNo "\nProceed? [y/N] "
+                           then askYesNo opts "\nProceed? [y/N] "
                            else return True
                 if not yes
                     then putStrLn "Aborted."
@@ -431,77 +418,12 @@ syncFilePhases profile mTag mHost1 path1 mHost2 path2 = do
                         _ <- execute SKFile mTag side2 side1 pairs2''
                         return ()
 
--- | 第 1 步（sync prepare）的输出：**按 root1 / root2 side 分组**，
---   每组只列真的发生了的动作：
---
---     [1/6] Sync prepare ...
---       at root1 side:
---         create vincent@192.168.1.140:Sync  [create OK]
---         helper = /usr/local/bin/hsbisync
---         home   = /home/vincent
---         repo = vincent@192.168.1.160:Sync  [write OK]
---       at root2 side:
---         repo = vincent@192.168.1.140:Sync  [write OK]
---
---   三件事决定每一行（用户 2026-09-23 定）：
---   * **哪一端** —— 分组标题 @at root1 side:@ / @at root2 side:@，不再拿地址当行首
---     标签：远端根常写成 @host:目录名@，再拼上格式里的冒号就成了 @host:目录: repo = …@
---     那样的双冒号，读不出来；
---   * **是不是 ssh** —— 只有远程端才报 @helper@ / @home@：那是握手唯一有意义的产物
---     （远端在跑哪份二进制、家目录在哪），本地端没有远端信息可报；
---   * **有没有动作** —— 同步目录**真建了**才 @create <路径>  [create OK]@、
---     repo **真写了**才 @repo = <地址>  [write OK]@；
---     没建、没写、本地端又无动作 → 连 @at rootN side:@ 标题都不出现。
-showPrepare
-    :: Root -> Root
-    -> (Bool, Bool)                              -- ^ 两端是否各建了同步目录
-    -> [(String, Maybe String, Maybe FilePath)]  -- ^ 握手结果（只含远程端）
-    -> (Maybe String, Maybe String)              -- ^ 两端各写进 repo 的地址（Nothing = 没写）
-    -> IO ()
-showPrepare root1 root2 (created1, created2) handshakes (repo1, repo2) =
-    mapM_ showSide [ ("root1", root1, created1, repo1)
-                   , ("root2", root2, created2, repo2) ]
-  where
-    showSide (which, root, created, mRepo) = do
-        let actions = concat
-                [ [ "create " ++ rootLabel root ++ "  [create OK]" | created ]
-                , handshakeLines root
-                , [ "repo = " ++ a ++ "  [write OK]" | Just a <- [mRepo] ]
-                ]
-        unless (null actions) $ do
-            putStrLn $ "  at " ++ which ++ " side:"
-            mapM_ (putStrLn . ("    " ++)) actions
-
-    -- 远程端报 helper / home（本地端没有远端可握手 → 一行都没有）。
-    -- 握手结果最多两条（一个 host 一条），直接找。
-    handshakeLines root = case root of
-        Local _    -> []
-        Remote h _ -> case [ (mHome, mExe) | (host, mHome, mExe) <- handshakes, host == h ] of
-            ((mHome, mExe) : _) ->
-                [ "helper = " ++ fromMaybe "(not reported)" mExe
-                , "home   = " ++ fromMaybe "?" mHome
-                ]
-            [] -> []
 
 -- ============================================================================
 -- 校验钩子：文件比较阶段，冲突 / 要传输 + 两端 size 相同 → 立刻核对内容
 -- ============================================================================
 
--- | FileChange 的文件名（不管哪个构造子）
-changeName :: FileChange -> FilePath
-changeName fc = case fc of
-    Noop fs _ _     -> filename fs
-    Added fs _ _    -> filename fs
-    Del fs _ _      -> filename fs
-    Conflict fs _ _ -> filename fs
 
--- | FileChange 携带的 FileState（不管哪个构造子）
-changeFS :: FileChange -> FileState
-changeFS fc = case fc of
-    Noop fs _ _     -> fs
-    Added fs _ _    -> fs
-    Del fs _ _      -> fs
-    Conflict fs _ _ -> fs
 
 -- | 文件比较阶段的钩子：把"有冲突的"和"要传输的"文件里**两端 size 相同**的拿出来，
 --   安静地逐个校对两端内容（SHA512），然后把**确实一致**的按来时路分类列出：
@@ -568,20 +490,7 @@ verifySameSizeCandidates idx1 idx2 side1 side2 pairs1 pairs2 = do
                                               && Set.member (changeName fc) conflicts1S) ]
                     return (pairs1'', pairs2'')
 
--- | 把校验结果按“本来是冲突”/“本来要传”分两组打印（一致的那些）
-showGroupFor :: [FilePath] -> [(FilePath, CandKind)] -> IO ()
-showGroupFor same confirmed = do
-    let showGroup lbl ns = unless (null ns) $ do
-            putStrLn $ "  " ++ lbl ++ ":"
-            forM_ ns $ \n -> putStrLn $ "  - " ++ n
-    unless (null same) $ do
-        showGroup "Not real conflict" [ n | (n, CandConflict) <- confirmed ]
-        showGroup "No need transfer" [ n | (n, CandTransfer) <- confirmed ]
 
--- | 校验钩子里候选的来源：本来就报冲突的 / 本来要传输的
---   （用来把"校验后一致"的文件分成两组显示：will not conflict / will not transfer）
-data CandKind = CandConflict | CandTransfer
-    deriving (Eq, Show)
 
 -- | 核对一对文件：内容相同 → 把**较旧那端** mtime 对齐到较新那端并返回 True；
 --   内容不同 / 读不到 → 维持原样返回 False。两种都不打印（结果只在摘要里体现）。
@@ -647,9 +556,9 @@ setMtimeOnlySide (Rmt hh) relPath t = do
 --   但清行绝对不能阻塞：终端可能把按键即时送达（没有跟回车），此时阻塞等回车
 --   会让人以为"要按两次 y"。所以只看 hReady —— 有就丢，没有就立刻返回。
 --   EOF 视为 No（管道输入不足时不会抛异常挂掉）。
-askYesNo :: String -> IO Bool
-askYesNo prompt = do
-    auto <- readIORef autoConfirm
+askYesNo :: Opts -> String -> IO Bool
+askYesNo opts prompt = do
+    let auto = optAutoConfirm opts
     if auto
         then do
             putStrLn (prompt ++ "y  (--no-confirm)")
@@ -711,9 +620,9 @@ askYesNo prompt = do
 --
 --   即"真正一致" = 该做的都做成了 **且** 一条冲突都不剩。
 syncLinkPhase
-    :: String -> Maybe String
+    :: Opts -> String -> Maybe String
     -> Maybe String -> FilePath -> Maybe String -> FilePath -> IO Bool
-syncLinkPhase profile mTag mHost1 path1 mHost2 path2 = do
+syncLinkPhase opts profile mTag mHost1 path1 mHost2 path2 = do
     putStrLn "\n[3/6] Syncing symlinks ..."
     ((_label1, (last1, cur1), _, tombs1), (_label2, (last2, cur2), _, tombs2)) <-
         concurrently (readSideK SKLink mTag mHost1 path1) (readSideK SKLink mTag mHost2 path2)
@@ -758,7 +667,7 @@ syncLinkPhase profile mTag mHost1 path1 mHost2 path2 = do
             if not (hasApplicableAction pairs1'' pairs2'')
                 then return False
                 else do
-                    yes <- askYesNo "\nApply symlink changes? [y/N] "
+                    yes <- askYesNo opts "\nApply symlink changes? [y/N] "
                     if not yes
                         then do
                             putStrLn "Aborted (symlink phase)."
@@ -1066,12 +975,12 @@ getHelperStates
 getHelperStates hh which kind = do
     r <- call hh (Msg.cmd which [("kind", kindName kind)])
     case r of
-        Left err -> error $ which ++ " failed: " ++ err
+        Left err -> fatal (which ++ " failed: " ++ err)
         Right v  -> case Msg.field "entries" v of
             Just e  -> return ( parseStateValue e
                               , Msg.fieldBools "rmdir" v
                               , maybe [] parseStateValue (Msg.field "tombstones" v) )
-            Nothing -> error $ which ++ ": response has no \"entries\""
+            Nothing -> fatal (which ++ ": response has no \"entries\"")
 
 -- ============================================================================
 -- Helper 管理
@@ -1183,7 +1092,7 @@ delEnd SKFile (Lcl root) relPath = do
 delEnd SKFile (Rmt hh)  relPath = do
     res <- call hh (Msg.cmd "unlink" [("kind", kindName FileKind), ("path", Msg.str relPath)])
     case res of
-        Left err -> error $ "FATAL: remote unlink failed: " ++ err
+        Left err -> fatal ("remote unlink failed: " ++ err)
         Right _  -> return True
 delEnd SKLink (Lcl root) relPath = do
     ok <- lclLinkRemove root relPath
@@ -1192,7 +1101,7 @@ delEnd SKLink (Lcl root) relPath = do
 delEnd SKLink (Rmt hh) relPath = do
     res <- call hh (Msg.cmd "unlink" [("kind", kindName LinkKind), ("path", Msg.str relPath)])
     case res of
-        Left err -> error $ "FATAL: remote unlink (link) failed: " ++ err
+        Left err -> fatal ("remote unlink (link) failed: " ++ err)
         Right v  -> case Msg.asBool =<< Msg.field "notLink" v of
             Just True -> do
                 putStrLn $ "  WARNING: not a symlink, left untouched: " ++ relPath
@@ -1209,7 +1118,7 @@ appendEnd kind (Rmt hh) _mTag rec relPath = do
     res <- call hh (Msg.cmd cmd [ ("kind", kindName (kindState kind))
                                 , ("path", Msg.str relPath) ])
     case res of
-        Left err -> error $ "FATAL: remote " ++ cmd ++ " failed: " ++ err
+        Left err -> fatal ("remote " ++ cmd ++ " failed: " ++ err)
         Right _  -> return ()
 
 -- | 跨端复制文件：传输 + 校验（rename 之前） + 记录。
@@ -1427,112 +1336,9 @@ drainRemoteSend hh sz = do
 -- 其他
 -- ============================================================================
 
--- | 第 4 步的收尾：本次扫描期间**发起过的每一次 rmdir**，按 root 分别列出。
---
---   * 成功的 → 列在 "removed empty directories" 下面（正常情况就是全部）；
---   * **失败的单独告警**：判定为空之后 rmdir 本该必然成功，出现失败说明
---     "判定"与"事实"不一致（竞态：判定与 rmdir 之间进了新条目），或文件系统拒绝
---     （挂载点 EBUSY / 权限不足 / 只读文件系统）—— 这是值得看一眼的信号，不静默吞掉。
---
---   顺序是深 → 浅（子目录先被删掉，父目录才可能变空）。什么都没发起就一个字不说。
-showRmdirResults :: String -> [(FilePath, Bool)] -> IO ()
-showRmdirResults which rs = do
-    let ok  = [ p | (p, True)  <- rs ]
-        bad = [ p | (p, False) <- rs ]
-    unless (null ok) $ do
-        putStrLn $ "\n" ++ which ++ " removed empty directories:"
-        forM_ ok $ \d -> putStrLn $ "  - " ++ d
-    unless (null bad) $ do
-        putStrLn $ "\nWARNING: " ++ which ++ " could not remove empty directories:"
-        forM_ bad $ \d -> putStrLn $ "  - " ++ d
 
--- | 第 5 步的初步统计：一端一行，四种状态都列（含 0）。
---
---   两端地址第 0 步已经列过（@root1 = …@ / @root2 = …@），这里不再重复，只写
---   @root1@ / @root2@（用户 2026-09-22 要求）。
---   统计内容是**每侧相对自己基线**的状态变化（'diffOneSide' 的直接结果），
---   早于冲突消解与内容校验，所以叫"初步"。
---   四种 = new / updated / unchanged / deleted；'None' 表示该侧从未有过该条目，
---   不属于它的"自身状态变化"，故不列。
-showStats :: String -> SideStats -> IO ()
-showStats which s = putStrLn $
-    "  " ++ which ++ ": new "       ++ show (statNew s)
-        ++ ", updated "   ++ show (statUpdated s)
-        ++ ", unchanged " ++ show (statUnchanged s)
-        ++ ", deleted "   ++ show (statDeleted s)
 
--- | 第 5 步的**初步结果**：把两端算出来的动作按种类计数（紧跟在两端状态统计之后）。
---
---   种类就是 'SyncAction' 的 5 个构造子（无动作的 'Nothing' 不是种类，不计）：
---   receive（要接收）/ delete（要删除）/ conflict（冲突，跳过）/
---   record-add（已同步，只记 added）/ record-delete（两端已删，只记 deleted）。
---   两端**合并计数**、五种都列（含 0）。计数按**名字去重**：一个真冲突在 pairs1 /
---   pairs2 里各有一条（同一个文件），它只算 1 个（与 'showSummary' 的 "N conflicts" 同口径）。
---
---   这是"初步"的：内容校验（接下来的 Extra content check）会把一部分
---   receive / conflict 改成 record-add，所以这里的数字可能比第 6 步的摘要注意大。
---   恒定打印（全 0 也打），位置在两端状态统计之后、`Nothing to do.` / 内容校验之前。
-showActionResult
-    :: [(FileChange, Maybe SyncAction)] -> [(FileChange, Maybe SyncAction)] -> IO ()
-showActionResult pairs1 pairs2 = do
-    -- 一次建集、一次分桶。旧写法对 entries 做 5 次 dedup（每次一个 200 万
-    -- 元素的 String Set），光是这一步就要几分钟，而它发生在 showStats 之后
-    -- ——用户看到的就是"统计已经打出来了却还卡着"。
-    -- 去重键仍是 (名字, 动作)，与原来的逐段 dedup 同语义。
-    let uniq = Set.fromList [ (changeName fc, a) | (fc, Just a) <- pairs1 ++ pairs2 ]
-        counts = Set.foldl' (\m (_, a) -> Map.insertWith (+) a (1 :: Int) m)
-                            Map.empty uniq
-        n a = Map.findWithDefault 0 a counts
-    putStrLn $ "  result: " ++ show (n Receive)       ++ " receive"
-                 ++ ", "      ++ show (n Remove)         ++ " delete"
-                 ++ ", "      ++ show (n Unsolvable)    ++ " conflict"
-                 ++ ", "      ++ show (n RecordAdd)      ++ " record-add"
-                 ++ ", "      ++ show (n RecordDelete)   ++ " record-delete"
 
-showSummary :: [(FileChange, Maybe SyncAction)] -> [(FileChange, Maybe SyncAction)] -> IO ()
-showSummary pairs1 pairs2 = do
-    -- 清单本身**全量打印**（保持原行为）：调用方要看完整动作清单。
-    -- 这里只去掉重复的拼接：旧写法把 @pairs1 ++ pairs2@ 拼了三遍。
-    let allPairs = pairs1 ++ pairs2
-        add1 = [ (f, d1, d2) | (Added    fs d1 d2, Just Receive) <- pairs1, let f = filename fs ]
-        del1 = [ (f, d1, d2) | (Del  fs d1 d2, Just Remove)  <- pairs1, let f = filename fs ]
-        add2 = [ (f, d1, d2) | (Added    fs d1 d2, Just Receive) <- pairs2, let f = filename fs ]
-        del2 = [ (f, d1, d2) | (Del  fs d1 d2, Just Remove)  <- pairs2, let f = filename fs ]
-        recAdds = dedup [ f | (Noop fs _ _, Just RecordAdd)    <- allPairs, let f = filename fs ]
-        recDels = dedup [ f | (Del  fs _ _, Just RecordDelete) <- allPairs, let f = filename fs ]
-        conf = dedup [ (f, d1, d2) | (Conflict fs d1 d2, Just Unsolvable) <- allPairs, let f = filename fs ]
-
-    when (not (null del1)) $ do
-        putStrLn "\nroot1 will delete:"
-        forM_ del1 $ \(f, d1, d2) ->
-            putStrLn $ "  - " ++ f ++ "  [r1:" ++ sideStateLabel d1 ++ " r2:" ++ sideStateLabel d2 ++ "]"
-    when (not (null add1)) $ do
-        putStrLn "\nroot1 will receive (root2 -> root1):"
-        forM_ add1 $ \(f, d1, d2) ->
-            putStrLn $ "  - " ++ f ++ "  [r1:" ++ sideStateLabel d1 ++ " r2:" ++ sideStateLabel d2 ++ "]"
-    when (not (null del2)) $ do
-        putStrLn "\nroot2 will delete:"
-        forM_ del2 $ \(f, d1, d2) ->
-            putStrLn $ "  - " ++ f ++ "  [r1:" ++ sideStateLabel d1 ++ " r2:" ++ sideStateLabel d2 ++ "]"
-    when (not (null add2)) $ do
-        putStrLn "\nroot2 will receive (root1 -> root2):"
-        forM_ add2 $ \(f, d1, d2) ->
-            putStrLn $ "  - " ++ f ++ "  [r1:" ++ sideStateLabel d1 ++ " r2:" ++ sideStateLabel d2 ++ "]"
-    when (not (null recAdds)) $ do
-        putStrLn "\nAlready in sync (will record as added):"
-        forM_ recAdds $ \f ->
-            putStrLn $ "  - " ++ f
-    when (not (null recDels)) $ do
-        putStrLn "\nAlready deleted (will record as deleted):"
-        forM_ recDels $ \f ->
-            putStrLn $ "  - " ++ f
-    when (not (null conf)) $ do
-        putStrLn "\nConflicts (will skip):"
-        forM_ conf $ \(f, d1, d2) ->
-            putStrLn $ "  - " ++ f ++ "  [r1:" ++ sideStateLabel d1 ++ " r2:" ++ sideStateLabel d2 ++ "]"
-    let total = length add1 + length del1 + length add2 + length del2
-              + length recAdds + length recDels
-    putStrLn $ "\nTotal: " ++ show total ++ " operations, " ++ show (length conf) ++ " conflicts"
 
 -- ============================================================================
 -- repo：显式双端同步时把对端地址写下来（供以后 hsbisync sync <profile> 免参同步）

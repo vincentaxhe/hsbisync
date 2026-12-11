@@ -1,5 +1,6 @@
 module State where
 
+import Fail (fatal)
 import Control.Exception (catch, IOException, try)
 import Control.Monad (filterM, when)
 import Data.Bits ((.&.))
@@ -142,13 +143,6 @@ currentStateWith cleanup root = do
     res <- scanRelFrom cleanup seed 0 root root ign
     sts <- mapM (statRel root) (srFiles res)
     return (sts, srRmdir res)
-
--- | @dir@ 相对 @root@ 的深度（相等为 0）。
---   供需要从任意子目录起步的调用方（如 'scanRelLinks'）定初值。
-relDepth :: FilePath -> FilePath -> Int
-relDepth root dir
-    | dir == root = 0
-    | otherwise   = length (filter (== '/') (makeRelative root dir)) + 1
 
 -- ============================================================================
 -- 扫描：文件阶段
@@ -388,11 +382,11 @@ classifyLinkEntry path = do
 --     * @Nothing@      —— 普通仓库：用 lstat 判断是不是链接；
 --     * @Just table@   —— jail 型仓库：磁盘上没有真链接（都是真实目录/文件），
 --                         **表中命中即当链接**，且绝不解析它的目标。
-scanRelLinks :: Maybe LinkTable.Table -> FilePath -> FilePath -> Ignore -> IO [FilePath]
+scanRelLinks :: Maybe LinkTable.Table -> FilePath -> Ignore -> IO [FilePath]
 -- 表模式：**表就是真相**，不扫目录 —— 只把表里的键按 ignore 过滤后返回。
 --   磁盘上没有对应目录是正常的（链接目标的内容可能还没同步过来），
 --   所以不能靠 listDirectory 来找"哪些条目是链接"。
-scanRelLinks (Just tbl) root _ ignoreRules = do
+scanRelLinks (Just tbl) root ignoreRules = do
     let names = Map.keys tbl
     osPaths <- mapM encodeFS names
     kinds <- mapM (\n -> do
@@ -402,10 +396,26 @@ scanRelLinks (Just tbl) root _ ignoreRules = do
         ignored = zipWith (ignores ignoreRules) osPaths (map isDirFlag kinds)
     return [ n | (n, ign) <- zip names ignored, not ign ]
 
-scanRelLinks Nothing root dir0 ignoreRules0 = go (relDepth root dir0) dir0 ignoreRules0
+scanRelLinks Nothing root ignoreRules = scanLinksWith False root ignoreRules
+
+-- | 递归收集软链接（不跟随，目录链接不进入它的子树），返回相对路径。
+--
+--   @includeTopLevel@ 决定第一层（同步根直接子项）的链接是否也计入：
+--
+--   * @False@ —— **链接阶段**口径。第一层归文件阶段展开（polyrepo 用法），
+--     这里不记；但仍要**递归进去**找里面的深层链接，否则深度 ≥2 的链接
+--     永远同步不过去。
+--   * @True@ —— **jail 转换**口径。每一个真实链接都要收进表；漏掉会让表
+--     建成空表，链接阶段判它们“消失”并向对端传播删除（实测踩到：
+--     @jail: 0 link(s)@ 而目录里明明有链接）。
+--
+--   两种口径共用同一套遍历，只差一个条件 —— 以前它们是两份几乎逐行相同的
+--   拷贝，改一处很容易漏另一处。
+scanLinksWith :: Bool -> FilePath -> Ignore -> IO [FilePath]
+scanLinksWith includeTopLevel root ignoreRules = go (0 :: Int) root
   where
     -- @depth@ = @dir@ 自身的深度（同步根为 0），与文件阶段 'classifyEntry' 同一口径
-    go depth dir ignoreRules = do
+    go depth dir = do
         entries <- listDirectory dir
         let atRoot  = dir == root
             visible = [ e | e <- entries
@@ -422,60 +432,30 @@ scanRelLinks Nothing root dir0 ignoreRules0 = go (relDepth root dir0) dir0 ignor
                        | (fp, k, ign) <- zip3 fullPaths kinds ignored
                        , k /= OtherEntry, not ign ]
 
-        -- 只记录**深层**链接（@depth >= 1@ 意味着条目在 depth+1 >= 2 层）：
-        -- 首层的链接归文件阶段展开（polyrepo），在这里也记会让对端先建出链接，
-        -- 文件阶段再往里写就穿透回源端。
-        let links  = [ l | (l, k) <- kept, depth >= 1
-                        , k == LinkEntry || k == LinkDirEntry ]
+            -- 本目录里的条目都在 depth+1 层
+            inTopLevel = depth == 0
+            links  = [ l | (l, k) <- kept
+                         , includeTopLevel || not inTopLevel
+                         , k == LinkEntry || k == LinkDirEntry ]
             realDirs = [ d | (d, RealDirEntry) <- kept ]
-            -- 首层的目录链接：**不记录，但递归进去**，找里面的深层链接
-            linkDirs = [ d | (d, LinkDirEntry) <- kept, depth == 0 ]
+            -- 首层目录链接：链接阶段不记录，但递归进去找深层链接；
+            -- jail 口径不进（表只需键到链接这一层）。
+            linkDirs = [ d | (d, LinkDirEntry) <- kept, not includeTopLevel, inTopLevel ]
 
-        subsReal <- concat <$> mapM (\d -> go (depth + 1) d ignoreRules) realDirs
-        subsLink <- concat <$> mapM (\d -> go (depth + 1) d ignoreRules) linkDirs
+        subsReal <- concat <$> mapM (go (depth + 1)) realDirs
+        subsLink <- concat <$> mapM (go (depth + 1)) linkDirs
         return (map (makeRelative root) links ++ subsReal ++ subsLink)
 
 -- | 扫描同步目录中**所有真实链接**（不限深度），供 jail 转换 / 预检使用。
---
---   与 'scanRelLinks' 的区别：后者是**链接阶段**的口径，会跳过第一层链接
---   （那一层归文件阶段展开）。但 jail 必须把**每一个**真实链接收进表 ——
---   否则表建成空表，链接阶段会判它们“消失”并向对端传播删除（实测踩到：
---   @jail: 0 link(s)@，而目录里明明有一条链接）。
---
---   所以这里不走 'scanRelLinks'，而是把所有 lstat 为链接的条目、连同
---   目录链接子树里的链接全部收集起来（目录链接自身也算一条，但不进它的子树：
---   表只需键到链接这一层）。
+--   见 'scanLinksWith' 的 @includeTopLevel = True@ 口径。
 scanAllRealLinks :: FilePath -> Ignore -> IO [FilePath]
-scanAllRealLinks root ignoreRules = go root
-  where
-    go dir = do
-        entries <- listDirectory dir
-        let atRoot  = dir == root
-            visible = [ e | e <- entries
-                          , not (atRoot && takeFileName e == ".bisync") ]
-
-        let fullPaths = [dir </> e | e <- visible]
-        kinds <- mapM classifyLinkEntry fullPaths
-
-        let relPaths = map (makeRelative root) fullPaths
-        osPaths <- mapM encodeFS relPaths
-        let isDirFlag k = case k of LinkDirEntry -> True; RealDirEntry -> True; _ -> False
-            ignored  = zipWith (ignores ignoreRules) osPaths (map isDirFlag kinds)
-            kept     = [ (fp, k)
-                       | (fp, k, ign) <- zip3 fullPaths kinds ignored
-                       , k /= OtherEntry, not ign ]
-
-            links    = [ l | (l, k) <- kept, k == LinkEntry || k == LinkDirEntry ]
-            realDirs = [ d | (d, RealDirEntry) <- kept ]
-
-        subs <- concat <$> mapM go realDirs
-        return (map (makeRelative root) links ++ subs)
+scanAllRealLinks = scanLinksWith True
 
 -- | 扫描同步目录中所有"可见"软链接（相对路径）
 scanLinks :: Maybe LinkTable.Table -> FilePath -> IO [FilePath]
 scanLinks mtbl root = do
     ign <- readIgnore root
-    scanRelLinks mtbl root root ign
+    scanRelLinks mtbl root ign
 
 -- | 读本端的链接表：文件不存在 → @Nothing@（普通仓库）；内容坏 → 直接报错
 --   （当空表会把所有链接判成"消失"，太危险）。
@@ -697,7 +677,7 @@ writeEntries fp entries = do
     -- 确认写入成功
     written <- BS.readFile fp
     when (BS.length written /= BS.length content) $
-        error $ "writeEntries: verification failed for " ++ fp
+        fatal ("writeEntries: verification failed for " ++ fp)
 
 -- | 合并 added 条目到 state：同文件名则覆盖，否则追加
 --
@@ -824,10 +804,10 @@ appendLineVerified what fp line = do
     back <- withBinaryFile fp ReadMode $ \h -> do
         sz <- hFileSize h
         when (sz < fromIntegral n) $
-            error (what ++ ": verification failed for " ++ fp)
+            fatal (what ++ ": verification failed for " ++ fp)
         hSeek h AbsoluteSeek (sz - fromIntegral n)
         BS.hGet h n
-    when (back /= line) $ error (what ++ ": verification failed for " ++ fp)
+    when (back /= line) $ fatal (what ++ ": verification failed for " ++ fp)
 
 -- | 刚在本端建/改了链接 @linkRel@：把本端文件状态里该链接**子树**下的基线条目作废。
 --

@@ -1,5 +1,6 @@
 module Write where
 
+import Fail (fatal)
 import Control.Exception (IOException, bracket, catch, try)
 import System.Directory
     ( createDirectory, createDirectoryIfMissing, doesDirectoryExist, doesFileExist
@@ -427,14 +428,14 @@ getIgnoreRemote :: HelperHandle -> IO (Maybe (Integer, Int, String))
 getIgnoreRemote hh = do
     r <- call hh (Msg.cmd "getignore" [])
     case r of
-        Left err -> error $ "getignore failed: " ++ err
+        Left err -> fatal ("getignore failed: " ++ err)
         Right v
             | Just False <- Msg.asBool =<< Msg.field "exists" v -> return Nothing
             | otherwise -> case ( Msg.fieldInt "mtime" v
                                 , Msg.fieldInt "mode" v
                                 , Msg.fieldStr "hash" v ) of
                 (Just mt, Just md, Just h) -> return $ Just (mt, fromIntegral md, h)
-                _ -> error $ "getignore: bad response: " ++ show v
+                _ -> fatal ("getignore: bad response: " ++ show v)
 
 -- ============================================================================
 -- 符号链接：把链接当成"内容 = 指向字符串"的文件
@@ -480,6 +481,16 @@ removeLinkSafe path = do
             r <- (try (removeLink path) :: IO (Either IOException ()))
             return (either (const False) (const True) r)
 
+-- | 静默执行一个清理动作：失败不报（清理临时文件/链接用）。
+--
+--   只在“操作失败也不影响正确性”的地方用 —— 比如删临时文件、删一个刚建叉的链接。
+--   真正需要报告的失败应该返回 @Left@。
+ignoreIO :: IO () -> IO ()
+ignoreIO action = action `catch` handler
+  where
+    handler :: IOException -> IO ()
+    handler _ = return ()
+
 -- | 递归删除一棵目录树（**只给用户显式发起的 @unjail@ 用**）。
 --
 --   目录内部的链接只 unlink，不跟随：避免删到根外。
@@ -489,17 +500,12 @@ removeTreeRecursively path = do
     case r of
         Left _ -> return ()
         Right st
-            | isSymbolicLink st -> quiet (removeLink path)
+            | isSymbolicLink st -> ignoreIO (removeLink path)
             | isDirectory st -> do
                 entries <- listDirectory path
                 mapM_ (removeTreeRecursively . (path </>)) entries
-                quiet (removeDirectory path)
-            | otherwise -> quiet (removeFile path)
-  where
-    quiet :: IO () -> IO ()
-    quiet action = action `catch` handler
-    handler :: IOException -> IO ()
-    handler _ = return ()
+                ignoreIO (removeDirectory path)
+            | otherwise -> ignoreIO (removeFile path)
 
 -- | 解析路径**末端**的符号链接（父目录不动）：返回实际应当读写的目标路径。
 --
@@ -595,15 +601,10 @@ writeLinkAt replace root path targetBytes _mode mtime_ expectedHash = do
                                     back <- readLinkContent path
                                     if hashBytes back /= expectedHash
                                         then do
-                                            quiet (removeLink path)
+                                            ignoreIO (removeLink path)
                                             return $ Left
                                                 "verification failed after write; link removed"
                                         else return (Right ())
-  where
-    quiet :: IO () -> IO ()
-    quiet action = action `catch` handler
-    handler :: IOException -> IO ()
-    handler _ = return ()
 
 -- | 为链接腾位置。
 --
