@@ -869,13 +869,13 @@ execute kind mTag self other pairs = do
         recordDels = [ nameToPath (filename fs)
                      | (Del   fs _ _, Just RecordDelete)  <- pairs ]
     unless (null recordAdds) $ do
-        putStrLn "\nRecording as added..."
+        putStrLn $ "\nRecording as added (" ++ show (length recordAdds) ++ ")..."
         forM_ recordAdds $ \relPath -> do
             putStrLn $ "  add " ++ relPath
             appendEnd kind self  mTag RecAdd relPath
             appendEnd kind other mTag RecAdd relPath
     unless (null recordDels) $ do
-        putStrLn "\nRecording as deleted..."
+        putStrLn $ "\nRecording as deleted (" ++ show (length recordDels) ++ ")..."
         forM_ recordDels $ \relPath -> do
             putStrLn $ "  del " ++ relPath
             appendEnd kind self  mTag RecDelete relPath
@@ -883,7 +883,7 @@ execute kind mTag self other pairs = do
     okRemoves <- if null removes
         then return True
         else do
-            putStrLn "\nDeleting then record..."
+            putStrLn $ "\nDeleting then record (" ++ show (length removes) ++ ")..."
             and <$> forM removes (\(relPath, _, _) -> do
                 putStrLn $ "  " ++ kindDeleteVerb kind ++ " " ++ relPath
                 ok <- delEnd kind self relPath
@@ -897,7 +897,7 @@ execute kind mTag self other pairs = do
     okReceives <- if null receives
         then return True
         else do
-            putStrLn "\nReceiving then record..."
+            putStrLn $ "\nReceiving then record (" ++ show (length receives) ++ ")..."
             and <$> forM receives (\(relPath, srcMode, srcMtime) -> do
                 putStrLn $ "  " ++ kindVerb kind ++ " " ++ relPath
                 copyEndToEnd kind other self mTag relPath srcMode srcMtime)

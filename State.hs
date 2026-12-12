@@ -43,6 +43,11 @@ import qualified Data.Text as T (pack, unpack)
 emptyIgnore :: Ignore
 emptyIgnore = parse (T.pack "")
 
+-- | 四路 zip（base 只有 zip3）
+zip4 :: [a] -> [b] -> [c] -> [d] -> [(a, b, c, d)]
+zip4 (a:as) (b:bs) (c:cs) (d:ds) = (a, b, c, d) : zip4 as bs cs ds
+zip4 _ _ _ _                     = []
+
 -- ============================================================================
 -- Data types
 -- ============================================================================
@@ -291,10 +296,14 @@ scanRelFrom cleanup visited root dir ignoreRules = do
     let dirs  = [ d | (d, DirEntry) <- kept ]
         -- 文件 → (相对路径, 跟随后的 stat)。'classifyEntry' 把 stat 的结果
         -- 一并返回了，这里直接带走；不再在 'currentStateWith' 里逐条重查。
-        -- 相对路径复用上面已算好的 relPaths，不重复调 makeRelative。
+        --
+        -- **必须用 ignored 过滤**：这里以前直接 zip3 relPaths/kinds' 取 FileEntry，
+        -- 把 ignore 判定漏掉了 —— 目录靠 'kept' 过滤，文件却全部漏过，于是
+        -- `.*` 这类规则对文件完全失效（实测：198 个隐藏文件被当普通文件同步）。
         fileStats = [ (rel, fs)
-                    | (rel, k, (_, mfs)) <- zip3 relPaths kinds' kinds
+                    | (rel, k, (_, mfs), ign) <- zip4 relPaths kinds' kinds ignored
                     , k == FileEntry
+                    , not ign
                     , Just fs <- [mfs] ]
         files = map fst fileStats
 
