@@ -32,8 +32,10 @@ import qualified Data.Set as Set
 import qualified Msg
 
 import qualified Data.ByteString as BS
+import qualified Data.ByteString.Char8 as B8
 import qualified Data.ByteString.Builder as B
 import qualified Data.Text.Encoding as T
+import qualified Data.Text.Encoding.Error as TEE (lenientDecode)
 import qualified Data.Text.IO as TIO
 import qualified Data.Text as T (pack, unpack)
 
@@ -51,12 +53,30 @@ emptyIgnore = parse (T.pack "")
 --   * 本地：@EpochTime → UTCTime@（通过 'posixSecondsToUTCTime'）
 --   * 远程：JSON 中的 epoch 秒整数 → 'UTCTime'（通过 json）
 --   两者产生等价的 'Eq' 实例，'Sync.sync' 可直接比较。
+--
+--   名字用严格 'BS.ByteString' 而不是 'FilePath'（= String）：Map/Set 的键比较
+--   从此是 memcmp，而不是逐字符走链表。实测 115 万条基线时，String 键让
+--   'Sync.sync' 花 150 CPU 秒，换成 ByteString 后降到秒级。
 data FileState = FileState
     { size     :: !Integer
     , mtime    :: !UTCTime
     , mode     :: !Int
-    , filename :: !FilePath
+    , filename :: !BS.ByteString
     } deriving (Show, Eq, Ord)
+
+-- | 条目名（严格字节）→ 文件系统路径。
+--
+--   只在与文件系统 / 终端交互的边界用：内部一律拿字节当键。
+nameToPath :: BS.ByteString -> FilePath
+nameToPath = T.unpack . T.decodeUtf8With TEE.lenientDecode
+
+-- | 'filename' 的路径形式（'nameToPath' 的便捷包装）
+filenamePath :: FileState -> FilePath
+filenamePath = nameToPath . filename
+
+-- | 文件系统路径 → 条目名（构造 'FileState' 时用）
+pathToName :: FilePath -> BS.ByteString
+pathToName = T.encodeUtf8 . T.pack
 
 -- | 单侧文件差异（4 种）
 --
@@ -148,7 +168,7 @@ currentStateWith cleanup root = do
         FileState (fromIntegral (fileSize fs))
                   (posixSecondsToUTCTime (realToFrac (modificationTime fs)))
                   (fromIntegral (fileMode fs) .&. 0o7777)
-                  relPath
+                  (pathToName relPath)
 
 -- ============================================================================
 -- 扫描：文件阶段
@@ -327,7 +347,7 @@ statRel root relPath = do
     let sz = fromIntegral (fileSize fs)
         mt = posixSecondsToUTCTime (realToFrac (modificationTime fs))
         md = fromIntegral (fileMode fs) .&. 0o7777
-    return $ FileState sz mt md relPath
+    return $ FileState sz mt md (pathToName relPath)
 
 -- ============================================================================
 -- 扫描：链接阶段（不跟随，只收链接本身）
@@ -483,7 +503,7 @@ statLinkRel root relPath = do
     let sz = fromIntegral (fileSize fs)
         mt = posixSecondsToUTCTime (realToFrac (modificationTime fs))
         md = fromIntegral (fileMode fs) .&. 0o7777
-    return $ FileState sz mt md relPath
+    return $ FileState sz mt md (pathToName relPath)
 
 -- | 同 'statLinkRel'，但支持链接表模式（表里只有 target 与 mtime）。
 statLinkRelT :: Maybe LinkTable.Table -> FilePath -> FilePath -> IO FileState
@@ -494,7 +514,7 @@ statLinkRelT (Just tbl) _ relPath = case Map.lookup relPath tbl of
         (LinkTable.entrySize e)
         (posixSecondsToUTCTime (fromIntegral (LinkTable.entryMtime e)))
         0o777
-        relPath
+        (pathToName relPath)
 
 -- ============================================================================
 -- 获取上次同步状态（从 .bisync/ 目录读取）
@@ -552,7 +572,7 @@ readLastStateKind kind root mTag = do
 --   （与“文件存在但为空”区分：后者仍然要触发写回/清理，与旧行为一致）。
 readStateParts
     :: StateKind -> FilePath -> Maybe String
-    -> IO ([FileState], Maybe (Set.Set FilePath))
+    -> IO ([FileState], Maybe (Set.Set BS.ByteString))
 readStateParts kind root mTag = do
     let stateDir = root </> ".bisync" </> fromMaybe "" mTag
         (stateName, addedName, deletedName) = kindFileNames kind
@@ -571,7 +591,7 @@ readStateParts kind root mTag = do
     if hasDeleted
         then do
             raw <- BS.readFile deletedFile
-            let dels = Set.fromList (map (T.unpack . T.decodeUtf8) (bsLines raw))
+            let dels = Set.fromList (filter (not . BS.null) (bsLines raw))
             return (st', Just dels)
         else return (st', Nothing)
 
@@ -618,31 +638,27 @@ readEntries fp = do
     if not exists then return []
     else do
         raw <- BS.readFile fp
-        let lineStrs = filter (not . null)
-                     $ map (T.unpack . T.decodeUtf8)
-                     $ bsLines raw
-        return $ map parseLineStrict lineStrs
+        let lineBytes = filter (not . BS.null) (bsLines raw)
+        return $ map parseLineStrict lineBytes
 
--- | 解析一行 "size,mtime,filename"，失败则 error 退出
+-- | 解析一行 @"size,mtime,filename"@（字节直接切片，不经过 String），失败则 error 退出
 --   mode 不存储在 state 文件中，解析时填 0（仅用于 diff 比较，不参与 sameFile）
-parseLineStrict :: String -> FileState
+parseLineStrict :: BS.ByteString -> FileState
 parseLineStrict line =
-    case break (== ',') line of
-        (sizeStr, ',' : rest) ->
-            case break (== ',') rest of
-                (mtimeStr, ',' : file) ->
-                    case (reads sizeStr, reads mtimeStr) of
-                        ([(sz, "")], [(mt, "")]) ->
-                            FileState
-                                sz
-                                (posixSecondsToUTCTime (realToFrac (mt :: Integer)))
-                                0
-                                file
-                        _ -> bad
-                _ -> bad
+    let (sizeStr, rest1) = B8.break (== ',') line
+        (mtimeStr, rest2) = B8.break (== ',') (BS.drop 1 rest1)
+        file = BS.drop 1 rest2
+    in case (B8.readInt sizeStr, B8.readInteger mtimeStr) of
+        (Just (sz, _), Just (mt, _))
+            | not (BS.null rest1), not (BS.null rest2) ->
+                FileState
+                    (fromIntegral sz)
+                    (posixSecondsToUTCTime (realToFrac (mt :: Integer)))
+                    0
+                    (BS.copy file)   -- 切片会拖住整块 buffer：拷一份独立的
         _ -> bad
   where
-    bad = error $ "parseLineStrict: invalid state line: " ++ line
+    bad = error $ "parseLineStrict: invalid state line: " ++ B8.unpack line
 
 -- | 写入 state 文件（原始字节写入，必须成功否则退出）
 writeEntries :: FilePath -> [FileState] -> IO ()
@@ -650,8 +666,8 @@ writeEntries fp entries = do
     createDirectoryIfMissing True (takeDirectory fp)
     let tmpFp = fp ++ ".tmp"
     let content = BS.concat
-            [ T.encodeUtf8 (T.pack (show (size fs) ++ "," ++ show (posixSecs (mtime fs)) ++ ","))
-              <> T.encodeUtf8 (T.pack (filename fs))
+            [ B8.pack (show (size fs) ++ "," ++ show (posixSecs (mtime fs)) ++ ",")
+              <> filename fs
               <> BS.singleton 10
             | fs <- entries ]
     BS.writeFile tmpFp content
@@ -683,11 +699,11 @@ mergeAdds adds st =
 -- ============================================================================
 
 -- | 文件名 → 条目。同名重复时**保留先出现的那条**（与关联表 @lookup@ 语义一致）
-indexStates :: [FileState] -> Map.Map FilePath FileState
+indexStates :: [FileState] -> Map.Map BS.ByteString FileState
 indexStates = Map.fromListWith (\_ old -> old) . map (\fs -> (filename fs, fs))
 
 -- | 一批条目占用哪些文件名
-nameSet :: [FileState] -> Set.Set FilePath
+nameSet :: [FileState] -> Set.Set BS.ByteString
 nameSet = Set.fromList . map filename
 
 -- | 顺序保持的去重（O(n log n)，替代 @Data.List.nub@ 的 O(n²)）：
@@ -755,8 +771,8 @@ appendAddedKind kind root mTag relPath = do
     createDirectoryIfMissing True stateDir
     mtbl <- linkTableOf root
     fs <- statKindRelT mtbl kind root relPath
-    let line = T.encodeUtf8 (T.pack (show (size fs) ++ "," ++ show (posixSecs (mtime fs)) ++ ","))
-            <> T.encodeUtf8 (T.pack relPath)
+    let line = B8.pack (show (size fs) ++ "," ++ show (posixSecs (mtime fs)) ++ ",")
+            <> pathToName relPath
             <> BS.singleton 10
     appendLineVerified "appendAdded" addedFp line
 
@@ -804,8 +820,9 @@ discardStateUnder root mTag linkRel = do
     st <- lastStateKind FileKind root mTag
     let (stateName, _, _) = kindFileNames FileKind
         stateFile = root </> ".bisync" </> fromMaybe "" mTag </> stateName
-        prefix  = dropTrailingPathSeparator linkRel
-        under f = f == prefix || take (length prefix + 1) f == prefix ++ "/"
+        prefix  = pathToName (dropTrailingPathSeparator linkRel)
+        slash   = B8.singleton '/'
+        under f = f == prefix || BS.isPrefixOf prefix f && BS.isPrefixOf slash (BS.drop (BS.length prefix) f)
         dropped = [ filename fs | fs <- st, under (filename fs) ]
         kept    = [ fs | fs <- st, not (under (filename fs)) ]
     when (not (null dropped)) $ do
@@ -865,7 +882,7 @@ stateValue = Msg.arr . map one
     one fs = Msg.arr [ Msg.int (size fs)
                      , Msg.int (posixSecs (mtime fs))
                      , Msg.int (fromIntegral (mode fs))
-                     , Msg.bytes (T.encodeUtf8 (T.pack (filename fs)))
+                     , Msg.bytes (filename fs)
                      ]
 
 -- | 状态列表的**流式编码**：直接写进 Builder，不建 `[Value]` 中间树。
@@ -883,7 +900,7 @@ stateBuilder sts = B.word8 91 <> go sts <> B.word8 93
           <> Msg.intBuilder (size fs)                <> B.word8 44
           <> Msg.intBuilder (posixSecs (mtime fs))   <> B.word8 44
           <> Msg.intBuilder (fromIntegral (mode fs)) <> B.word8 44
-          <> Msg.strBuilder (T.encodeUtf8 (T.pack (filename fs)))
+          <> Msg.strBuilder (filename fs)
           <> B.word8 93
 
 -- | 从消息值解析状态列表（形状见 'stateValue'）
@@ -899,6 +916,6 @@ parseStateValue v = case Msg.asArr v of
             , Just md <- Msg.asInt c
             , Just nm <- Msg.asStr d ->
                 FileState sz (posixSecondsToUTCTime (fromIntegral mt))
-                          (fromIntegral md) (T.unpack (T.decodeUtf8 nm))
+                          (fromIntegral md) (BS.copy nm)
         _ -> error "parseStateValue: expected [size,mtime,mode,name]"
 

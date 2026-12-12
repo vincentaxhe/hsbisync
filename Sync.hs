@@ -1,6 +1,7 @@
 {-# LANGUAGE BangPatterns #-}
 module Sync where
 
+import qualified Data.ByteString as BS
 import qualified Data.Map as Map
 import qualified Data.Set as Set
 import State (FileState(..), FileChange(..), SideState(..), sameFile, diffOneSide, dedup)
@@ -63,11 +64,11 @@ sync (last1, last2) (cur1, cur2) =
        , diffStats diff2, zip changes2 (map toAct changes2) )
 
 -- | SideState 列表按文件名索引（同名重复保留先出现的）
-indexSideStates :: [SideState] -> Map.Map FilePath SideState
+indexSideStates :: [SideState] -> Map.Map BS.ByteString SideState
 indexSideStates = Map.fromListWith (\_ old -> old) . map (\ss -> (sideStateName ss, ss))
 
 -- | 为 Absent 构造占位 FileState（size=0, mtime=epoch, mode=0）
-dummyFS :: FilePath -> FileState
+dummyFS :: BS.ByteString -> FileState
 dummyFS name = FileState 0 (read "1970-01-01 00:00:00 UTC") 0 name
 
 -- | 消解形式冲突 → 实质冲突
@@ -78,7 +79,7 @@ dummyFS name = FileState 0 (read "1970-01-01 00:00:00 UTC") 0 name
 --   其余 Conflict 保留为 Unsolvable。
 resolveConflicts
     :: [(FileChange, Maybe SyncAction)] -> [(FileChange, Maybe SyncAction)]
-    -> ( [(FilePath, FileState)]             -- ^ 可自动消解（供 summary 展示）
+    -> ( [(BS.ByteString, FileState)]             -- ^ 可自动消解（供 summary 展示）
        , [(FileChange, Maybe SyncAction)]    -- ^ pairs1：消解的 → Record
        , [(FileChange, Maybe SyncAction)]    -- ^ pairs2：消解的 → 移除
        )
@@ -162,7 +163,7 @@ sideStateLabel ss = case ss of
     SDeleted _    -> "deleted"
 
 -- | 从 SideState 提取文件名
-sideStateName :: SideState -> FilePath
+sideStateName :: SideState -> BS.ByteString
 sideStateName ss = case ss of
     Absent fs     -> filename fs
     SNew fs       -> filename fs

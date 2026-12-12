@@ -36,7 +36,7 @@ import State
     , lastStateKind, lastStateKindT, appendAddedKind, appendDeletedKind, discardStateUnder, posixSecs
     , linkTableOf, scanAllRealLinks
     , readIgnore
-    , indexStates, dedup, sameFile
+    , indexStates, dedup, sameFile, nameToPath
     )
 import Sync (sync, SyncAction(..), resolveConflicts)
 import Write
@@ -382,8 +382,8 @@ syncFilePhases opts profile mTag mHost1 path1 mHost2 path2 = do
 --   只在**文件阶段**做；链接阶段的"内容"是指向字符串，另有判定。
 --   调用点在展示摘要与确认之前，所以用户看到的是已经校完的最终结果。
 verifySameSizeCandidates
-    :: Map.Map FilePath FileState             -- ^ root1 当前状态索引（'indexStates'）
-    -> Map.Map FilePath FileState             -- ^ root2 当前状态索引
+    :: Map.Map BS.ByteString FileState             -- ^ root1 当前状态索引（'indexStates'）
+    -> Map.Map BS.ByteString FileState             -- ^ root2 当前状态索引
     -> Side -> Side
     -> [(FileChange, Maybe SyncAction)]          -- ^ pairs1
     -> [(FileChange, Maybe SyncAction)]          -- ^ pairs2
@@ -408,14 +408,14 @@ verifySameSizeCandidates idx1 idx2 side1 side2 pairs1 pairs2 = do
             putStrLn "\n  Extra content check ..."
             hFlush stdout
             confirmed <- filterM (\(n, _) -> identicalAndAlign idx1 idx2 side1 side2 n) sized
-            let same = map fst confirmed
-            showGroupFor same confirmed
-            if null same
+            let sameNames = map fst confirmed    -- 名字（ByteString），用于标记与集合
+            showGroupFor (map nameToPath sameNames) [ (nameToPath n, k) | (n, k) <- confirmed ]
+            if null sameNames
                 then return (pairs1, pairs2)
                 else do
                     -- 冲突在两侧各有一条；转换后只让其中一侧发起记录即可
                     -- （'execute' 的 RecordAdd 同时记两端，两边都转会在 added 里留重复行）
-                    let sameSet     = Set.fromList same
+                    let sameSet     = Set.fromList sameNames
                         conflicts1S = Set.fromList [ filename fs | (Conflict fs _ _, _) <- pairs1 ]
                         pairs1'' = map (markRecordAdd sameSet) pairs1
                         pairs2'' = [ p | p@(fc, _) <- map (markRecordAdd sameSet) pairs2
@@ -427,13 +427,14 @@ verifySameSizeCandidates idx1 idx2 side1 side2 pairs1 pairs2 = do
 
 -- | 核对一对文件：内容相同 → 把**较旧那端** mtime 对齐到较新那端并返回 True；
 --   内容不同 / 读不到 → 维持原样返回 False。两种都不打印（结果只在摘要里体现）。
-identicalAndAlign :: Map.Map FilePath FileState -> Map.Map FilePath FileState
-                  -> Side -> Side -> FilePath -> IO Bool
+identicalAndAlign :: Map.Map BS.ByteString FileState -> Map.Map BS.ByteString FileState
+                  -> Side -> Side -> BS.ByteString -> IO Bool
 identicalAndAlign idx1 idx2 side1 side2 name =
     case (Map.lookup name idx1, Map.lookup name idx2) of
         (Just fs1, Just fs2) -> do
-            mh1 <- hashSideContent side1 name
-            mh2 <- hashSideContent side2 name
+            let p = nameToPath name
+            mh1 <- hashSideContent side1 p
+            mh2 <- hashSideContent side2 p
             case (mh1, mh2) of
                 (Just h1, Just h2)
                     | h1 == h2 -> do
@@ -441,13 +442,13 @@ identicalAndAlign idx1 idx2 side1 side2 name =
                             t2    = posixSecs (mtime fs2)
                             newer = max t1 t2
                         when (t1 /= t2) $
-                            setMtimeOnlySide (if t1 < t2 then side1 else side2) name newer
+                            setMtimeOnlySide (if t1 < t2 then side1 else side2) p newer
                         return True
                 _ -> return False
         _ -> return False
 
 -- | 把"实质相同"的一对改成"已同步、只需记录"（'execute' 会同时记两端）
-markRecordAdd :: Set.Set FilePath -> (FileChange, Maybe SyncAction) -> (FileChange, Maybe SyncAction)
+markRecordAdd :: Set.Set BS.ByteString -> (FileChange, Maybe SyncAction) -> (FileChange, Maybe SyncAction)
 markRecordAdd names (Conflict fs d1 d2, _)
     | Set.member (filename fs) names = (Noop fs d1 d2, Just RecordAdd)
 markRecordAdd names (Added fs d1 d2, _)
@@ -620,7 +621,7 @@ syncLinkPhase opts profile mTag mHost1 path1 mHost2 path2 = do
 discardLocal :: Side -> Maybe String -> [(FileChange, Maybe SyncAction)] -> IO ()
 discardLocal (Lcl root) mTag pairs =
     forM_ [ filename fs | (Added fs _ _, Just Receive) <- pairs ] $
-        \relPath -> discardStateUnder root mTag relPath
+        \relPath -> discardStateUnder root mTag (nameToPath relPath)
 discardLocal (Rmt _) _ _ = return ()
 
 -- | 按需为两端派生 helper，在其生命周期内执行动作（文件/链接阶段共用）
@@ -859,13 +860,13 @@ hasUnresolved pairs1 pairs2 = any unresolved (pairs1 ++ pairs2)
 --   把分歧在下一轮隐掉；留原样才能下一轮重新发现它。
 execute :: SyncKind -> Maybe String -> Side -> Side -> [(FileChange, Maybe SyncAction)] -> IO Bool
 execute kind mTag self other pairs = do
-    let receives   = [ (filename fs, mode fs, posixSecs (mtime fs))
+    let receives   = [ (nameToPath (filename fs), mode fs, posixSecs (mtime fs))
                      | (Added     fs _ _, Just Receive)       <- pairs ]
-        removes    = [ (filename fs, d1, d2)
+        removes    = [ (nameToPath (filename fs), d1, d2)
                      | (Del   fs d1 d2, Just Remove)      <- pairs ]
-        recordAdds = [ filename fs
+        recordAdds = [ nameToPath (filename fs)
                      | (Noop fs _ _, Just RecordAdd)     <- pairs ]
-        recordDels = [ filename fs
+        recordDels = [ nameToPath (filename fs)
                      | (Del   fs _ _, Just RecordDelete)  <- pairs ]
     unless (null recordAdds) $ do
         putStrLn "\nRecording as added..."

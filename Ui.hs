@@ -20,11 +20,12 @@ module Ui
 
 import Control.Monad (forM_, unless, when)
 import Data.Maybe (fromMaybe)
+import qualified Data.ByteString as BS
 import qualified Data.Map as Map
 import qualified Data.Set as Set
 
 import Arg (Root(..), rootLabel)
-import State (FileChange(..), FileState(..), filename, dedup)
+import State (FileChange(..), FileState(..), filename, nameToPath, dedup)
 import Sync (SyncAction(..), SideStats(..), sideStateLabel)
 
 -- | 程序标题：总是最先打印（在任何检查、握手、建目录之前）
@@ -87,7 +88,7 @@ showPrepare root1 root2 (created1, created2) handshakes (repo1, repo2) =
             [] -> []
 
 -- | FileChange 的文件名（不管哪个构造子）
-changeName :: FileChange -> FilePath
+changeName :: FileChange -> BS.ByteString
 changeName fc = case fc of
     Noop fs _ _     -> filename fs
     Added fs _ _    -> filename fs
@@ -195,31 +196,31 @@ showSummary pairs1 pairs2 = do
     when (not (null del1)) $ do
         putStrLn "\nroot1 will delete:"
         forM_ del1 $ \(f, d1, d2) ->
-            putStrLn $ "  - " ++ f ++ "  [r1:" ++ sideStateLabel d1 ++ " r2:" ++ sideStateLabel d2 ++ "]"
+            putStrLn $ "  - " ++ nameToPath f ++ "  [r1:" ++ sideStateLabel d1 ++ " r2:" ++ sideStateLabel d2 ++ "]"
     when (not (null add1)) $ do
         putStrLn "\nroot1 will receive (root2 -> root1):"
         forM_ add1 $ \(f, d1, d2) ->
-            putStrLn $ "  - " ++ f ++ "  [r1:" ++ sideStateLabel d1 ++ " r2:" ++ sideStateLabel d2 ++ "]"
+            putStrLn $ "  - " ++ nameToPath f ++ "  [r1:" ++ sideStateLabel d1 ++ " r2:" ++ sideStateLabel d2 ++ "]"
     when (not (null del2)) $ do
         putStrLn "\nroot2 will delete:"
         forM_ del2 $ \(f, d1, d2) ->
-            putStrLn $ "  - " ++ f ++ "  [r1:" ++ sideStateLabel d1 ++ " r2:" ++ sideStateLabel d2 ++ "]"
+            putStrLn $ "  - " ++ nameToPath f ++ "  [r1:" ++ sideStateLabel d1 ++ " r2:" ++ sideStateLabel d2 ++ "]"
     when (not (null add2)) $ do
         putStrLn "\nroot2 will receive (root1 -> root2):"
         forM_ add2 $ \(f, d1, d2) ->
-            putStrLn $ "  - " ++ f ++ "  [r1:" ++ sideStateLabel d1 ++ " r2:" ++ sideStateLabel d2 ++ "]"
+            putStrLn $ "  - " ++ nameToPath f ++ "  [r1:" ++ sideStateLabel d1 ++ " r2:" ++ sideStateLabel d2 ++ "]"
     when (not (null recAdds)) $ do
         putStrLn "\nAlready in sync (will record as added):"
         forM_ recAdds $ \f ->
-            putStrLn $ "  - " ++ f
+            putStrLn $ "  - " ++ nameToPath f
     when (not (null recDels)) $ do
         putStrLn "\nAlready deleted (will record as deleted):"
         forM_ recDels $ \f ->
-            putStrLn $ "  - " ++ f
+            putStrLn $ "  - " ++ nameToPath f
     when (not (null conf)) $ do
         putStrLn "\nConflicts (will skip):"
         forM_ conf $ \(f, d1, d2) ->
-            putStrLn $ "  - " ++ f ++ "  [r1:" ++ sideStateLabel d1 ++ " r2:" ++ sideStateLabel d2 ++ "]"
+            putStrLn $ "  - " ++ nameToPath f ++ "  [r1:" ++ sideStateLabel d1 ++ " r2:" ++ sideStateLabel d2 ++ "]"
     let total = length add1 + length del1 + length add2 + length del2
               + length recAdds + length recDels
     putStrLn $ "\nTotal: " ++ show total ++ " operations, " ++ show (length conf) ++ " conflicts"

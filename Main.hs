@@ -32,7 +32,7 @@ import Helper (runHelper)
 import State
     ( FileState(..), DiffState(..), SideState(..), StateKind(..)
     , currentState, currentLinkState, diffOneSide
-    , readLastStateKind, indexStates, posixSecs
+    , readLastStateKind, indexStates, posixSecs, filenamePath
     )
 
 -- ============================================================================
@@ -297,13 +297,13 @@ diffOneTree tz cwd tag kind = do
                 Just s  -> putStrLn $ "  Updated: " ++ s
             putStrLn ""
             forM_ changed $ \(ds, fs, mPrev) -> do
-                putStrLn $ "  " ++ pad 8 (show ds) ++ "  " ++ filename fs
+                putStrLn $ "  " ++ pad 8 (show ds) ++ "  " ++ filenamePath fs
                 forM_ (detailLines tz kind ds fs mPrev) $ \l ->
                     putStrLn $ detailPad ++ l
                 when (kind == LinkKind) $ do
                     -- 链接当前指向哪里：只有链接**还在**（New/Updated）才读得到；
                     -- 已删除的读不到——基线只存长度+mtime，不存目标字符串。
-                    mTgt <- linkTarget (cwd </> filename fs)
+                    mTgt <- linkTarget (cwd </> filenamePath fs)
                     forM_ mTgt $ \t -> putStrLn $ detailPad ++ pad 8 "target" ++ "-> " ++ t
 
 -- | 该棵树的标题

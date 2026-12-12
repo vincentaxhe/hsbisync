@@ -81,8 +81,18 @@ diff / 冲突消解 / 传输算法：
 3. 写文件永远不破坏末端链接；改链接永远只动链接名。
 4. 新旧基线迁移时，若旧基线里有「链接展开产物」的条目，要作废而不是传播删除
    （见 `Exe.discardLocal`）。
+5. **条目名一律用严格 `ByteString`，不要用 `FilePath`（= String）当键**。
+   `FileState.filename` 就是 `ByteString`。Map/Set 的键比较因此是 memcmp；
+   换回 String 会让同步计算慢一个量级（实测 115 万条基线：ByteString 8.5 秒，
+   String 150 秒）。
+   只在**边界**转回路径：读写文件、拼路径、打印给用户时，用
+   `State.filenamePath` / `State.nameToPath`；反向用 `State.pathToName`。
+   不要在热路径上 `T.unpack` / `T.pack` 往返。
 
 ## 代码索引
+
+- 名字与路径互转：`State.pathToName`（构建时）、`State.nameToPath`（使用时）、
+  `State.filenamePath`（从 `FileState` 取路径）
 
 - 分类与扫描：`State.classifyEntry`、`State.scanRelFrom`、`State.scanLinksWith`
 - 链接条目元信息：`State.statLinkRel`（lstat）
