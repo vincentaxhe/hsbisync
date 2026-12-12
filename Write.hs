@@ -1,7 +1,7 @@
 module Write where
 
 import Fail (fatal)
-import Control.Exception (IOException, bracket, catch, try)
+import Control.Exception (IOException, bracket, catch, mask, onException, try)
 import System.Directory
     ( createDirectory, createDirectoryIfMissing, doesDirectoryExist, doesFileExist
     , removeFile, renameFile
@@ -36,13 +36,22 @@ import qualified Tmp
 
 -- | 在临时文件上干活：创建 → 交给 @act@（写完由调用方 rename 到目标名 = 提交）。
 --
---   **不做任何自动清理**：中断（Ctrl-C / 断线 / 断电）留下的临时文件就留在磁盘上，
---   下一次扫描会看到它（文件树保持真实），要不要排除由 ignore 决定，要清就手工删。
---   命名可识别（见 'Tmp'）就是为了让这件事做得成。
+--   临时文件在 'Tmp' 里“创建即登记”，所以进程被 Ctrl-C / SIGTERM / SIGHUP
+--   打断时，顶层收尾（'Main.topLevelCleanup'）会把它清掉。这里额外兜一层：
+--   @act@ 抛异常（不一定是异步异常，也可能是本地 IO 错误）时立即关句柄、删文件，
+--   不必等到顶层 —— 调用方若捕获了异常继续跑，也不会留下残骸。
+--   成功返回前注销：此时文件要么已被 @act@ rename 成目标，要么已被它自己删掉。
 withTemp :: FilePath -> (FilePath -> Handle -> IO a) -> IO a
-withTemp dir act = do
+withTemp dir act = mask $ \restore -> do
     (tmpPath, h) <- Tmp.createTemp dir
-    act tmpPath h
+    r <- restore (act tmpPath h) `onException` do
+        hClose h `catch` ignoreIOError
+        removeQuietly tmpPath
+    Tmp.unregisterTemp tmpPath
+    return r
+  where
+    ignoreIOError :: IOException -> IO ()
+    ignoreIOError _ = return ()
 
 -- ============================================================================
 -- Types
@@ -329,7 +338,8 @@ ensureDirChain = go (0 :: Int)
 -- | 准备目标：校验同步根、解析末端链接、递归建目录链、建可识别临时文件。
 --
 --   返回 @(实际目标路径, 临时文件路径, 句柄)@。提交用 'commitReceived'；放弃用
---   'removeQuietly'（临时文件命名规则见 'Tmp'：中断留下的残骸人工清）。
+--   'removeQuietly'。临时文件一经创建就在 'Tmp' 登记，进程被信号打断时由
+--   顶层收尾统一删除。
 openTargetTemp :: FilePath -> FilePath -> IO (Either String (FilePath, FilePath, Handle))
 openTargetTemp root path = do
     rootExists <- doesDirectoryExist root
@@ -346,9 +356,11 @@ openTargetTemp root path = do
                     (tmpPath, h) <- Tmp.createTemp dir
                     return (Right (target, tmpPath, h))
 
--- | 删一个文件，不存在/失败都静默（清理临时文件用）
+-- | 删一个文件并注销登记（清理临时文件用），不存在/失败都静默
 removeQuietly :: FilePath -> IO ()
-removeQuietly fp = removeFile fp `catch` handler
+removeQuietly fp = do
+    Tmp.unregisterTemp fp
+    removeFile fp `catch` handler
   where
     handler :: IOException -> IO ()
     handler _ = return ()
@@ -371,6 +383,7 @@ commitReceived target tmpPath mode_ mtime_ actual expected
         setFileMode tmpPath (fromIntegral mode_)
         setFileTimes tmpPath (fromIntegral mtime_) (fromIntegral mtime_)
         renameFile tmpPath target
+        Tmp.unregisterTemp tmpPath
         return (Right ())
 
 -- | 本地文件 → 本地目标（流式，内存 O(1)）。
@@ -400,6 +413,7 @@ copyFileStream srcPath root path mode_ mtime_ = do
                             setFileMode tmpPath (fromIntegral mode_)
                             setFileTimes tmpPath (fromIntegral mtime_) (fromIntegral mtime_)
                             renameFile tmpPath target
+                            Tmp.unregisterTemp tmpPath
                             return (Right ())
             hClose srcH
             return res

@@ -199,7 +199,9 @@ SYNC PROCEDURE
          created in the target's directory, given the right mode and mtime, and
          renamed onto the target name only after the hash check passes.
          Verification happens before the rename; on failure the temporary file
-         is discarded and the original file is untouched.
+         is discarded and the original file is untouched. An interrupted
+         transfer (Ctrl-C, SIGTERM, ssh disconnect) removes its incomplete
+         temporary files; only kill -9 or power loss leaves them behind.
 
 FILES
      .bisync/<profile>/repo

@@ -1,15 +1,21 @@
 module Main where
 
-import Control.Exception (IOException, try)
+import Control.Concurrent (myThreadId)
+import Control.Exception
+    ( IOException, SomeException, AsyncException(..)
+    , catch, fromException, mask_, throwIO, throwTo, try
+    )
 import Control.Monad (filterM, forM_, unless, when)
 import System.Directory
     ( doesDirectoryExist, doesFileExist
     , getCurrentDirectory, listDirectory
     )
 import System.Environment (getArgs)
-import System.Exit (exitFailure)
+import System.Exit (ExitCode(..), exitFailure, exitWith)
 import System.FilePath ((</>))
+import System.IO (hFlush, hPutStrLn, stderr)
 import System.Posix.Files (readSymbolicLink)
+import System.Posix.Signals (Handler(Catch), installHandler, sigHUP, sigINT, sigTERM)
 
 import Data.List (sort)
 
@@ -34,6 +40,9 @@ import State
     , currentState, currentLinkState, diffOneSide
     , readLastStateKind, indexStates, posixSecs, filenamePath
     )
+import qualified Tmp
+
+import Data.IORef (atomicModifyIORef', newIORef)
 
 -- ============================================================================
 -- 入口
@@ -49,6 +58,14 @@ main = do
     -- 顺序很重要：必须在创建句柄、读参数之前执行。
     setFileSystemEncoding utf8
     setLocaleEncoding utf8
+    -- 信号兜底要在任何文件写入之前装好：之后无论在哪一行被 Ctrl-C /
+    -- SIGTERM / SIGHUP（ssh 断线）打断，都由 'topLevelCleanup' 统一清理。
+    installSignalTrap
+    runMain `catch` topLevelCleanup
+
+-- | 原来的 main 主体（参数解析 + 子命令分发）
+runMain :: IO ()
+runMain = do
     args0 <- getArgs
     -- --jail <root> / --unjail <root>（都可重复）：本次同步显式地在该端
     -- 建立 / 删除 .bisync/link_table.json（存在性就是 jail 开关）。
@@ -78,6 +95,54 @@ main = do
         _                  -> showHelp
 
 -- | 完整说明文在 Help.hs（单一维护点）；此处只负责分发。
+
+-- ============================================================================
+-- 中断收尾
+-- ============================================================================
+
+-- | 装信号处理：SIGINT（Ctrl-C）、SIGTERM、SIGHUP（ssh 断开时由 sshd 发给
+--   远端会话的进程组）。
+--
+--   GHC 的 'installHandler' 在独立线程里跑 handler，所以这里只把信号转换成
+--   主线程的 'UserInterrupt' 异步异常；真正的清理在 'topLevelCleanup' ——
+--   与代码自己抛错走同一条出口（临时文件的在飞登记表在 'Tmp'）。
+--
+--   第一次信号之后的重复信号直接忽略：清理中途再被 Ctrl-C 打断，可能
+--   只删掉一半；忽略比半途而废好。真要强杀还有 kill -9。
+installSignalTrap :: IO ()
+installSignalTrap = do
+    tid <- myThreadId
+    fired <- newIORef False
+    let onSignal = do
+            first <- atomicModifyIORef' fired (\b -> (True, not b))
+            when first (throwTo tid UserInterrupt)
+    mapM_ (\s -> installHandler s (Catch onSignal) Nothing)
+          [sigINT, sigTERM, sigHUP]
+
+-- | 异常逃到顶层：先清掉本进程未完成的临时文件，再按原方式退出。
+--
+--   放在顶层而不是每个写入点：异步异常从任意一行穿出来，逐点包 bracket
+--   总会漏；临时文件在 'Tmp' 里“创建即登记、提交/放弃即注销”，出口处
+--   一次性收尾即可。
+--
+--   提示写 **stderr**：helper 的 stdout 是协议通道，冒一行人话进去会让
+--   主控端解析失败。
+topLevelCleanup :: SomeException -> IO ()
+topLevelCleanup e = mask_ $ do
+    n <- Tmp.cleanupTemps
+    when (n > 0) $ safeNote $
+        "Interrupted; removed " ++ show n ++ " incomplete temporary file(s)."
+    case fromException e of
+        Just UserInterrupt -> exitWith (ExitFailure 130)
+        Just ThreadKilled  -> exitWith (ExitFailure 130)
+        _                  -> throwIO e
+
+-- | 往 stderr 写一行，写不出去（连接已断）就算了
+safeNote :: String -> IO ()
+safeNote s = (hPutStrLn stderr s >> hFlush stderr) `catch` ignoreIO
+  where
+    ignoreIO :: IOException -> IO ()
+    ignoreIO _ = return ()
 
 -- | 从参数里抽出 @--jail@ / @--unjail@ 标记（都可重复）：它后面紧跟的那个
 --   路径就是 Jail 端 / 要被显式删掉链接表的那一端。
