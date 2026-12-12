@@ -17,8 +17,6 @@ SYNOPSIS
                  [--no-confirm]
      hsbisync sync <profile> <root1> <root2> [--jail <root>]...
                  [--unjail <root>]... [--no-confirm]
-     hsbisync jail
-     hsbisync unjail
      hsbisync diff <profile>
      hsbisync profile
      hsbisync help | --help
@@ -46,36 +44,30 @@ SUBCOMMANDS
          form can be used afterwards.
 
          Option --jail <root> (repeatable) only makes sure that end has an
-         empty .bisync/link_table.json (nothing happens if it already exists)
-         so the link phase compares against the table. It does not move any
-         links; use the jail / unjail subcommands for that. An end not named by
-         --jail is left untouched. The table is repo-wide (not per profile): a
-         repository is never half jail, so every profile shares one table. It is
-         a switch, so the path stays a positional argument:
+         empty .bisync/link_table.json (nothing happens if it already exists),
+         making that end a jail repository. It does not move any links: if that
+         end still has real symlinks it refuses and exits (an empty table would
+         make them "vanish" in the link phase and propagate a deletion to the
+         peer); remove those links by hand first. An end not named by --jail is
+         left untouched. The table is repo-wide (not per profile): a repository
+         is never half jail, so every profile shares one table. It is a switch,
+         so the path stays a positional argument:
              sync p --jail A B
              sync p A --jail B
 
          Option --unjail <root> (repeatable) only deletes
          .bisync/link_table.json on that end (nothing happens if it is not
-         there), explicitly turning that end back into an ordinary repository.
-         It only removes the file; links are not restored (use the unjail
-         subcommand for that). Also a switch, so the path stays positional; the
-         same end cannot be named by both --jail and --unjail.
+         there), turning that end back into an ordinary repository. It only
+         removes the file; links are not recreated - whatever sits at those
+         paths is synced as ordinary files afterwards. Also a switch, so the
+         path stays positional; the same end cannot be named by both --jail and
+         --unjail.
+
+         Once an end has settled into one form it should not be flipped back
+         and forth: the table --jail creates is empty, so switching back means
+         rebuilding the links by hand.
 
          Option --no-confirm: answer y at every confirmation (scripts, no tty).
-
-     jail
-         Turn the current directory into a jail repository: existing symlinks
-         move into .bisync/link_table.json and are unlinked; the link target's
-         content is then synced as real directories at the same relative path.
-         The table belongs to the repository, not to a profile: the file
-         baselines of every profile are invalidated, and the conversion applies
-         to all of them.
-
-     unjail
-         The reverse: the table's entries are recreated as real symlinks
-         (whatever occupies that path is removed first; the content is
-         re-synced), then the table is deleted.
 
      diff <profile>
          Read-only preview: changes of the current directory relative to the
@@ -115,8 +107,7 @@ JAIL REPOSITORIES
 
      --jail works on a remote root too: the helper creates the empty table
      there (and refuses if that end still has real links); --unjail works on a
-     remote root too (the helper deletes the table). The jail / unjail
-     conversion subcommands act on the local current directory only.
+     remote root too (the helper deletes the table).
 
 SYNC PROCEDURE
      A sync runs in 6 steps:
@@ -147,11 +138,6 @@ SYNC PROCEDURE
          the file phase compares by relative path + (size, mtime), which assumes
          that the same path refers to the same object on both ends; when links
          are not aligned that assumption fails.
-
-         When one end still holds a link but the other end's path is occupied
-         by a real file/directory (the link was replaced by content, not
-         removed), the link is restored on that end instead of propagating a
-         deletion. Only a path that is really gone propagates the deletion.
 
          A deletion is carried one step further: a link dropped from the
          baseline this run (link_deleted) is also deleted on the peer when the
@@ -226,8 +212,8 @@ FILES
 
      .bisync/link_table.json
          The link table of a jail repository; never synced. Its presence makes
-         the end jail; the jail / unjail subcommands or the --jail / --unjail
-         switches move between forms. It is repo-wide: every profile shares it.
+         the end jail; the --jail / --unjail switches move between forms. It is
+         repo-wide: every profile shares it.
 
      The three baseline files (one set for the file tree and one for the
      symlink tree, with the same shape):
@@ -298,10 +284,4 @@ EXAMPLES
 
      List all profiles:
          hsbisync profile
-
-     Turn the current directory into a jail repository:
-         hsbisync jail local
-
-     Turn it back into a normal repository:
-         hsbisync unjail local
 ```

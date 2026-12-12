@@ -134,7 +134,7 @@ save root tbl = do
 
 -- | 删表文件 = 该端转回普通仓库。返回**是否真的删掉了**（本来就没有 = False）。
 --
---   只删文件：不搬链接、不动基线（要还原成真实链接请用 @hsbisync unjail@）。
+--   只删文件：不搬链接、不重建链接。
 remove :: FilePath -> IO Bool
 remove root = do
     let p = tablePath root

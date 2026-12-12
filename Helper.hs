@@ -481,8 +481,7 @@ repoAlready fp addr = do
 -- | @{"cmd":"jail"}@ → @{"created":true|false}@
 --
 --   表已存在 → created=false（主控端不重复提示）。
---   该端还有真实链接 → 报错，让用户先在那台机器上跑 @hsbisync jail@，
---   否则空表会让这些链接判成“消失”并向对端传播删除。
+--   该端还有真实链接 → 报错：空表会让这些链接判成“消失”并向对端传播删除。
 --   链接表是**仓库级**的（@.bisync/link_table.json@），与 profile 无关。
 cmdJail :: FilePath -> IO ()
 cmdJail root = do
@@ -494,7 +493,7 @@ cmdJail root = do
             old <- scanAllRealLinks root ign
             if not (null old)
                 then replyErr ("jail: " ++ show (length old)
-                    ++ " real symlink(s) still here; run `hsbisync jail` on that host first")
+                    ++ " real symlink(s) still here; remove them on that host first")
                 else do
                     createDirectoryIfMissing True (root </> ".bisync")
                     LinkTable.save root LinkTable.isEmptyTable

@@ -23,7 +23,7 @@ import GHC.IO.Encoding (setFileSystemEncoding, setLocaleEncoding, utf8)
 
 import Arg (Root(..), parseRoot, parseSyncThree)
 import Exe
-    ( RootSource(..), convertFromJail, convertToJail
+    ( RootSource(..)
     , Opts(..), runSync
     )
 import Ui (printBanner)
@@ -74,8 +74,6 @@ main = do
             | otherwise    -> die "Usage: hsbisync --help"
         "diff" : rest      -> cmdDiff rest
         "profile" : rest   -> cmdProfile rest
-        "jail" : rest     -> cmdConvert True rest
-        "unjail" : rest   -> cmdConvert False rest
         "sync" : rest      -> syncCmd opts rest
         _                  -> showHelp
 
@@ -135,30 +133,6 @@ dropPrefix prefix s
     | take (length prefix) s == prefix = drop (length prefix) s
     | otherwise = s
 
--- ============================================================================
--- jail / unjail 子命令：在当前目录做仓库形态转换
--- ============================================================================
-
--- | @hsbisync jail@ / @hsbisync unjail@
---
---   只作用于**当前目录**（就是同步根本端）。已经是目标形态则什么都不做。
---   转换只做一次；之后同步流程根据 link_table.json 在不在自动选口径。
---
---   链接表是**仓库级**的（@.bisync/link_table.json@），与 profile 无关；
---   旧命令行的 @<profile>@ 仍然接受（兼容），但直接忽略并提示一句。
-cmdConvert :: Bool -> [String] -> IO ()
-cmdConvert toJail args = case args of
-    []  -> go
-    [p] -> do
-        putStrLn $ "  note: the link table is repo-wide (.bisync/link_table.json);"
-                ++ " profile " ++ p ++ " is ignored"
-        go
-    _   -> die ("Usage: hsbisync " ++ verb)
-  where
-    go = do
-        cwd <- getCurrentDirectory
-        if toJail then convertToJail cwd else convertFromJail cwd
-    verb = if toJail then "jail" else "unjail"
 
 -- ============================================================================
 -- sync 子命令

@@ -4,7 +4,7 @@ import Fail (fatal)
 import Control.Exception (IOException, bracket, catch, try)
 import System.Directory
     ( createDirectory, createDirectoryIfMissing, doesDirectoryExist, doesFileExist
-    , listDirectory, removeDirectory, removeFile, renameFile
+    , removeFile, renameFile
     )
 import System.FilePath (takeDirectory, isAbsolute, normalise, (</>))
 import System.IO
@@ -13,7 +13,7 @@ import System.IO
 import System.Posix.Files
     ( FileStatus
     , setFileMode, setFileTimes
-    , getSymbolicLinkStatus, isDirectory, isSymbolicLink
+    , getSymbolicLinkStatus, isSymbolicLink
     , readSymbolicLink, createSymbolicLink, removeLink
     , setSymbolicLinkTimesHiRes
     )
@@ -491,22 +491,6 @@ ignoreIO action = action `catch` handler
     handler :: IOException -> IO ()
     handler _ = return ()
 
--- | 递归删除一棵目录树（**只给用户显式发起的 @unjail@ 用**）。
---
---   目录内部的链接只 unlink，不跟随：避免删到根外。
-removeTreeRecursively :: FilePath -> IO ()
-removeTreeRecursively path = do
-    r <- (try (getSymbolicLinkStatus path) :: IO (Either IOException FileStatus))
-    case r of
-        Left _ -> return ()
-        Right st
-            | isSymbolicLink st -> ignoreIO (removeLink path)
-            | isDirectory st -> do
-                entries <- listDirectory path
-                mapM_ (removeTreeRecursively . (path </>)) entries
-                ignoreIO (removeDirectory path)
-            | otherwise -> ignoreIO (removeFile path)
-
 -- | 解析路径**末端**的符号链接（父目录不动）：返回实际应当读写的目标路径。
 --
 --   为什么需要：文件阶段对"指向文件的链接"是按**指向的文件**比较的，落地时必须写到
@@ -534,17 +518,17 @@ resolveLeafLink = go (0 :: Int)
 
 -- | 建/改一个符号链接（**同步路径**）。
 --
---   **不做任何“预清占位”**（用户 2026-12-12 定）：链接就是一次 @createSymbolicLink@，
---   而且“覆盖”本身是需要慎重的事 —— 所以只区分三种情况：
+--   **不用临时文件 + rename**（用户 2026-12-12 定）：链接只是一次 @symlink(2)@，
+--   没有“写了一半”的中间态；@rename@ 覆盖非空目录还会失败。所以就是一次
+--   @createSymbolicLink@，直接落在目标名上。
 --
---   * 路径不存在 → 直接建。
---   * 已是**同名链接** → unlink 后重建。这是同一逻辑条目的“更新”（指向变了）。
---   * 真实文件 / 真实目录 → **一律不动**，返回 @Left@ 并跳过。
---     文件内容不丢；目录也不会被递归删（以前递归删过，实测静默删掉用户 3 个文件）。
+--   **不预判路径上是什么**：只有“已经是一条链接”需要先 unlink
+--   （否则 @symlink(2)@ 必然 @EEXIST@，那是同一逻辑条目的“换指向”）。
+--   其余情况交给内核：路径上是真实文件/目录 → @EEXIST@ → 转成 @Left@。
+--   链接没同步上就不能进文件阶段，不需要在这里替内核做类型判断。
 --
---   用户显式发起的 @unjail@ 转换用 'replaceWithLink'（那个会清理占位）。
---
---   写入后读回指向做一次哈希校验（几十字节，便宜）；不符则删掉并报错。
+--   三步系统调用包在同一个 @try@ 里：失败一律变成 @Left@，不会以异常
+--   形式炸穿调用方而绕过闸门。
 --
 --   @mode@ 在 Linux 上对链接无意义：链接权限恒为 0777 且不可设置
 --   （没有 lchmod，fchmodat(AT_SYMLINK_NOFOLLOW) 返回 ENOTSUP），而 setFileMode 会跟随链接
@@ -557,26 +541,7 @@ writeLinkVerified
     -> Integer        -- ^ 链接自身 mtime（epoch 秒）
     -> String         -- ^ 期望的 SHA512（指向字符串的哈希）
     -> IO (Either String ())
-writeLinkVerified = writeLinkAt False
-
--- | 建/改一个符号链接（**@unjail@ 转换专用**）：占位节点挡路时先清理。
---
---   与 'writeLinkVerified' 的唯一差别：目标位置上已有真实文件/目录时，
---   先把它删掉再建链接。这是用户**显式**发起的“把这些位置换回链接”，
---   内容本来就会从对端重新同步。
---
---   同步流程永远走 'writeLinkVerified'，不会悄悄删掉对端的真实数据。
-replaceWithLink
-    :: FilePath -> FilePath -> BS.ByteString -> Int -> Integer -> String
-    -> IO (Either String ())
-replaceWithLink = writeLinkAt True
-
--- | 两个入口的共用实现。@replace@ = 允许用链接换掉真实文件/目录。
-writeLinkAt
-    :: Bool           -- ^ 占位挡路时是清理（True）还是拒绝（False）
-    -> FilePath -> FilePath -> BS.ByteString -> Int -> Integer -> String
-    -> IO (Either String ())
-writeLinkAt replace root path targetBytes _mode mtime_ expectedHash = do
+writeLinkVerified root path targetBytes _mode mtime_ expectedHash = do
     rootExists <- doesDirectoryExist root
     if not rootExists
         then return $ Left ("sync root does not exist: " ++ root)
@@ -586,34 +551,28 @@ writeLinkAt replace root path targetBytes _mode mtime_ expectedHash = do
             case mk of
                 Left e -> return $ Left e
                 Right () -> do
-                    gate <- prepareLinkSlot replace path
+                    gate <- prepareLinkSlot path
                     case gate of
                         Left e -> return $ Left e
                         Right () -> do
-                            rl <- (try (createSymbolicLink (linkTargetPath targetBytes) path)
-                                    :: IO (Either IOException ()))
-                            case rl of
-                                Left e -> return $ Left ("cannot create symlink " ++ path
-                                                         ++ ": " ++ show e)
-                                Right () -> do
+                            r <- try (do
+                                    createSymbolicLink (linkTargetPath targetBytes) path
                                     setSymbolicLinkTimesHiRes path
                                         (fromIntegral mtime_) (fromIntegral mtime_)
                                     back <- readLinkContent path
-                                    if hashBytes back /= expectedHash
-                                        then do
-                                            ignoreIO (removeLink path)
-                                            return $ Left
-                                                "verification failed after write; link removed"
-                                        else return (Right ())
+                                    return (hashBytes back == expectedHash))
+                            case r of
+                                Left e -> return $ Left ("cannot create symlink " ++ path
+                                                         ++ ": " ++ show (e :: IOException))
+                                Right True -> return (Right ())
+                                Right False -> do
+                                    ignoreIO (removeLink path)
+                                    return $ Left
+                                        "verification failed after write; link removed"
 
--- | 为链接腾位置。
---
---   * 不存在 → @Right ()@（直接建）
---   * 符号链接 → unlink（“同一个链接换个指向”，属于更新）
---   * @replace = True@（@unjail@）→ 删除占位节点（目录整棵删，不跟随内部链接）
---   * @replace = False@ 且是真实文件/目录 → @Left@，**不删任何东西**
-prepareLinkSlot :: Bool -> FilePath -> IO (Either String ())
-prepareLinkSlot replace path = do
+-- | 为链接腾位置：只做“已是链接 → unlink”这一件事，其余交给 @symlink(2)@。
+prepareLinkSlot :: FilePath -> IO (Either String ())
+prepareLinkSlot path = do
     st <- (try (getSymbolicLinkStatus path) :: IO (Either IOException FileStatus))
     case st of
         Left _ -> return (Right ())          -- 不存在：直接建
@@ -621,12 +580,7 @@ prepareLinkSlot replace path = do
             | isSymbolicLink s -> do
                 r <- (try (removeLink path) :: IO (Either IOException ()))
                 return $ either (Left . describe) (const (Right ())) r
-            | replace -> do
-                r <- (try (removeTreeRecursively path) :: IO (Either IOException ()))
-                return $ either (Left . describe) (const (Right ())) r
-            | otherwise ->
-                return $ Left ("refusing to overwrite " ++ path
-                               ++ " (exists and is not a symlink; left untouched)")
+            | otherwise -> return (Right ())   -- 挡路就让 symlink(2) 报 EEXIST
   where
     describe :: IOException -> String
     describe e = "cannot replace " ++ path ++ ": " ++ show e

@@ -5,10 +5,10 @@ import Control.Concurrent.Async (concurrently)
 import Control.Exception (ErrorCall, IOException, bracket, catch, displayException, try)
 import Control.Monad (filterM, forM, forM_, unless, when)
 import Data.Char (toLower)
-import Data.Maybe (fromMaybe, isJust, mapMaybe)
+import Data.Maybe (fromMaybe, isJust)
 import qualified Data.Map as Map
 import qualified Data.Set as Set
-import System.Directory (canonicalizePath, createDirectoryIfMissing, doesFileExist, removeFile)
+import System.Directory (canonicalizePath, createDirectoryIfMissing, doesFileExist)
 import System.FilePath ((</>))
 import System.IO
     ( IOMode(ReadMode), hClose, hFileSize, hFlush, openBinaryFile, stdout, stdin
@@ -25,25 +25,24 @@ import qualified Data.ByteString.Char8 as B8
 
 import Connect (destroyHelper, handshakeInfo, prepareRemotes, spawnHelper)
 import Ui
-    ( showPrepare, changeName, changeFS
+    ( showPrepare, changeName
     , showGroupFor, CandKind(..), showRmdirResults, showStats
     , showActionResult, showSummary )
 import qualified LinkTable
 import State
-    ( FileState(..), FileChange(..), SideState(..), StateKind(..)
-    , parseStateValue, statRel, statLinkRel
+    ( FileState(..), FileChange(..), StateKind(..)
+    , parseStateValue, statRel
     , currentStateWith, currentLinkState
     , lastStateKind, lastStateKindT, appendAddedKind, appendDeletedKind, discardStateUnder, posixSecs
     , linkTableOf, scanAllRealLinks
-    , profilesUnder, readIgnore
+    , readIgnore
     , indexStates, dedup, sameFile
     )
 import Sync (sync, SyncAction(..), resolveConflicts)
 import Write
     ( HelperHandle(..), call, readMsg, sendMsg, hGetExactly
-    , writeLinkVerified, replaceWithLink, readLinkContent
+    , writeLinkVerified, readLinkContent
     , hashBytes, hashFile, removeFileSafe, removeLinkSafe, getIgnoreRemote, setMtimeOnly
-    , entryExists
     , writeRepoFile
     , copyFileStream, copyExactly, copyExactlyHash, discardExactly, padZeros
     , openTargetTemp, commitReceived, removeQuietly
@@ -88,7 +87,7 @@ defaultOpts = Opts [] [] False
 -- | 按 @--jail@ / @--unjail@ 对指定端**只动 link_table.json**：
 --   @--jail@ 确保它存在（空表；已存在则不动），@--unjail@ 确保它不存在（没有则不动）。
 --
---   两者都不搬链接、不做任何转换 —— 转换用子命令 @jail@ / @unjail@；
+--   两者都不搬链接、不做任何转换；
 --   也不在当前列表里的端完全不动（不保证表存在与否）。
 --   之后链接阶段会自动按“表在不在”选择口径。
 applyRepoModes :: Opts -> String -> Root -> Root -> IO ()
@@ -116,7 +115,7 @@ applyRepoModes opts profile r1 r2 = do
                     then die $ unlines
                         [ "--jail: " ++ root ++ " still has " ++ show (length old)
                             ++ " real symlink(s); an empty table would delete them on the peer"
-                        , "  convert it first:  cd " ++ root ++ " && hsbisync jail"
+                        , "  convert it by hand first: remove those links on that end"
                         ]
                     else do
                         createDirectoryIfMissing True (root </> ".bisync")
@@ -152,72 +151,6 @@ applyRepoModes opts profile r1 r2 = do
         | otherwise = return ()
     rootText (Local p)    = p
     rootText (Remote h p) = h ++ ":" ++ p
-
--- | @hsbisync jail@：把当前目录转成 jail 型仓库。
---
---   现有真实链接收进表并从磁盘上删掉（只 unlink），链接子树下的文件基线
---   作废（**所有 profile** 都要作废 —— 链接表是仓库级的）—— 之后链接目标的内容
---   会作为真实目录落到同一相对路径。已经是 jail 则什么都不做。
-convertToJail :: FilePath -> IO ()
-convertToJail root = do
-    already <- LinkTable.exists root
-    if already
-        then putStrLn ("  already jail: " ++ LinkTable.tablePath root)
-        else do
-            ign  <- readIgnore root
-            rels <- scanAllRealLinks root ign
-            entries <- mapM (mkEntry root) rels
-            createDirectoryIfMissing True (root </> ".bisync")
-            LinkTable.save root (Map.fromList entries)
-            mapM_ (\r -> removeLinkSafe (root </> r)) rels
-            ps <- profilesUnder root
-            mapM_ (\p -> mapM_ (discardStateUnder root (Just p)) rels) ps
-            putStrLn $ "  jail: " ++ show (length rels) ++ " link(s) -> "
-                       ++ LinkTable.tablePath root
-
--- | 普通仓库 -> jail：把现有真实链接收进表，并从磁盘上删掉（只 unlink）。
---
---   删掉链接后，那些路径在本端就“不存在”了；若不把它们在文件基线里的
---   条目作废，下一轮会算成“本端删除了它们”并把对端的真实文件删掉。
---   （内部使用，入口见 'convertToJail'。）
-mkEntry :: FilePath -> FilePath -> IO (String, LinkTable.Entry)
-mkEntry root rel = do
-    FileState sz mt _ _ <- statLinkRel root rel
-    target <- readLinkContent (root </> rel)
-    return (rel, LinkTable.Entry (targetText target) sz (posixSecs mt))
-
--- | @hsbisync unjail@：把当前目录转回普通仓库。
---
---   表里的条目在磁盘上重建成真实链接；链接位置可能已被真实文件/目录占用
---   （jail 期间链接目标的内容就落在那里）。这是**用户显式**发起的转换，
---   所以用 'replaceWithLink'（占位挡路时先清理再建链接）——
---   内容不会丢：它本来就还会从对端重新同步。
---   （同步流程走 'writeLinkVerified'，不会默默删掉对端的真实数据。）
---
---   同样要作废文件基线（所有 profile），否则“路径要么悬空、要么指向根外”会被算成本端删除。
-convertFromJail :: FilePath -> IO ()
-convertFromJail root = do
-    ok <- LinkTable.exists root
-    unless ok (putStrLn ("  not a jail: " ++ LinkTable.tablePath root))
-    when ok $ do
-        r <- LinkTable.load root
-        case r of
-            Left e   -> ioError (userError e)
-            Right tbl -> do
-                mapM_ (restore tbl) (Map.toAscList tbl)
-                ps <- profilesUnder root
-                mapM_ (\p -> mapM_ (discardStateUnder root (Just p)) (Map.keys tbl)) ps
-                removeFile (LinkTable.tablePath root)
-                putStrLn $ "  unjail: " ++ show (Map.size tbl) ++ " link(s) restored"
-  where
-    restore _ (rel, e) = do
-        let content = T.encodeUtf8 (T.pack (LinkTable.entryTarget e))
-        -- unjail 是用户**显式**发起的转换：允许用链接替换真实目录占位
-        res <- replaceWithLink root (root </> rel) content 0o777
-                                  (LinkTable.entryMtime e) (hashBytes content)
-        case res of
-            Right () -> return ()
-            Left err -> ioError (userError (rel ++ ": " ++ err))
 
 -- ============================================================================
 -- 本地端的链接操作（按“本端是不是 jail 型仓库”分支）
@@ -643,16 +576,7 @@ syncLinkPhase opts profile mTag mHost1 path1 mHost2 path2 = do
 
     let (_, pairs1, _, pairs2) = sync (last1', last2') (cur1, cur2)
         (_, pairs1', pairs2') = resolveConflicts pairs1 pairs2
-
-    -- 「链接被真实内容替换」≠「链接被删除」：前者要把链接还原回去，不能把删除传给对端。
-    -- 实测踩过：jail 端删掉 link_table.json 变回普通仓库后，磁盘上是链接目标的内容，
-    -- 而 link_state 里还记着链接 → 这一端报 deleted，另一端的真链接就被删掉了
-    -- （接着文件阶段还把内容也删干净）。
-    (pairs1'', pairs2'') <- restoreReplacedLinks mHost1 path1 mHost2 path2 profile
-                                (Set.fromList (map filename (tombs1 ++ tombs2)))
-                                pairs1' pairs2'
-
-    let hasWork = any (isJust . snd) pairs1'' || any (isJust . snd) pairs2''
+    let hasWork = any (isJust . snd) pairs1' || any (isJust . snd) pairs2'
 
     -- 输出约定（用户 2026-09-22）：**只有真的有动作（要确认）时才列出来并提问**。
     -- 不统计两端软链接的前后条数（那是文件阶段的口径，链接阶段不需要），
@@ -660,11 +584,11 @@ syncLinkPhase opts profile mTag mHost1 path1 mHost2 path2 = do
     if not hasWork
         then return True
         else do
-            showSummary pairs1'' pairs2''
+            showSummary pairs1' pairs2'
             -- 只剩冲突（要跳过的那些）时没有要执行的动作：不必确认，也不用起 helper，
             -- 列完清单直接结束（用户 2026-09-23 定，与文件阶段口径一致）——但结构没谈成，
             -- 返回 False，文件阶段不做。
-            if not (hasApplicableAction pairs1'' pairs2'')
+            if not (hasApplicableAction pairs1' pairs2')
                 then return False
                 else do
                     yes <- askYesNo opts "\nApply symlink changes? [y/N] "
@@ -674,115 +598,16 @@ syncLinkPhase opts profile mTag mHost1 path1 mHost2 path2 = do
                             return False
                         else do
                             applied <- withHelpers mHost1 path1 mHost2 path2 profile $ \side1 side2 -> do
-                                ok1 <- execute SKLink mTag side1 side2 pairs1''
-                                discardLocal side1 mTag pairs1''
-                                ok2 <- execute SKLink mTag side2 side1 pairs2''
-                                discardLocal side2 mTag pairs2''
+                                ok1 <- execute SKLink mTag side1 side2 pairs1'
+                                discardLocal side1 mTag pairs1'
+                                ok2 <- execute SKLink mTag side2 side1 pairs2'
+                                discardLocal side2 mTag pairs2'
                                 return (ok1 && ok2)
                             unless applied $
                                 putStrLn "  WARNING: symlink changes not fully applied."
                             -- 真正一致 = 该做的都落地了 **且** 没留下未消解冲突
-                            return (applied && not (hasUnresolved pairs1'' pairs2''))
+                            return (applied && not (hasUnresolved pairs1' pairs2'))
 
--- ============================================================================
--- 链接阶段修正：链接被真实内容替换 → 还原链接（而不是传播删除）
--- ============================================================================
-
--- | 一次「链接被真实内容替换」的候选：一端仍持有链接、另一端报「删除」
-data Replaced = Replaced
-    { rhFs :: FileState    -- ^ 仍持有链接那一端的元信息（size = 指向长度、mtime = 链接自身）
-    , rhD1 :: SideState    -- ^ root1 侧状态（两端共用）
-    , rhD2 :: SideState    -- ^ root2 侧状态
-    , rhOn :: Int          -- ^ 1 = root1 仍持有；2 = root2 仍持有
-    }
-
--- | 链接阶段的第一道修正：**「链接被真实内容替换」不是「链接被删除」**。
---
---   场景（实测踩过，后果很重）：jail 端删掉 @link_table.json@ 变回普通仓库（README 里
---   写的就是这种切换方式），磁盘上留着的是链接目标的内容（真实目录/文件），而
---   @link_state@ 里仍记着那是一条链接 → 该端把链接报成 @deleted@，另一端（真正持有
---   链接的那端）于是把链接**删掉**；删除还会传染到文件阶段，把内容也删干净。
---
---   判据：一端报「删除」、另一端**仍然持有**该链接，且报删除那一端的**路径上还占着东西**
---   （真实文件/目录）→ 链接是被内容替换了，不是被删除。真删除时那个路径是空的。
---
---   处理：报删除的那一端改为**接收**（把链接还原），持有端不动。还原后
---   'discardLocal' / helper 的 @recvLink@ 会作废该子树下的文件基线，内容由文件阶段
---   重新同步；若那一端是 jail，则按链接表写条目（内容继续留在同步目录里）。
---
---   第一个集合是**本轮刚删掉的链接**（墓碑）：它们要克制地删掉，不能被“还原”回来。
-restoreReplacedLinks
-    :: Maybe String -> FilePath -> Maybe String -> FilePath -> String
-    -> Set.Set FilePath
-    -> [(FileChange, Maybe SyncAction)]
-    -> [(FileChange, Maybe SyncAction)]
-    -> IO ([(FileChange, Maybe SyncAction)], [(FileChange, Maybe SyncAction)])
-restoreReplacedLinks mHost1 path1 mHost2 path2 profile tombNames pairs1 pairs2 = do
-    let holders = Map.fromList
-            [ (filename (rhFs h), h)
-            | h <- mapMaybe (holderOf 1) pairs1 ++ mapMaybe (holderOf 2) pairs2
-            , not (Set.member (filename (rhFs h)) tombNames) ]
-    if Map.null holders
-        then return (pairs1, pairs2)
-        else do
-            -- 只有「丢失侧路径上还有东西」的才还原；真删除（路径已空）必须继续传播
-            found <- withHelpers mHost1 path1 mHost2 path2 profile $ \side1 side2 ->
-                filterM (\h -> sideEntryExists
-                                  (if rhOn h == 1 then side2 else side1)
-                                  (filename (rhFs h)))
-                        (Map.elems holders)
-            if null found
-                then return (pairs1, pairs2)
-                else do
-                    let m = Map.fromList [ (filename (rhFs h), h) | h <- found ]
-                    putStrLn $ "  restoring link (real content at that path): "
-                        ++ unwords (Map.keys m)
-                    return (map (conv m 1) pairs1, map (conv m 2) pairs2)
-  where
-    -- 本端（which）还有这个链接、对端报删除 → 还原候选
-    holderOf :: Int -> (FileChange, Maybe SyncAction) -> Maybe Replaced
-    holderOf which (fc, _) = case fc of
-        Del fs d1 d2      -> mk fs d1 d2
-        Conflict fs d1 d2 -> mk fs d1 d2
-        _                 -> Nothing
-      where
-        mk fs d1 d2
-            | which == 1, isHeldSS d1, isGoneSS d2 = Just (Replaced fs d1 d2 1)
-            | which == 2, isHeldSS d2, isGoneSS d1 = Just (Replaced fs d1 d2 2)
-            | otherwise                             = Nothing
-
-    -- 持有端：不再删除；丢失端：改成接收（用持有端的 size/mtime）。
-    -- 丢失侧的状态标成 absent：它现在确实没有链接（只是路径上还有内容），
-    -- 否则摘要会出现「root2 will receive … [r2:deleted]」这种自相矛盾的行。
-    conv :: Map.Map FilePath Replaced -> Int
-         -> (FileChange, Maybe SyncAction) -> (FileChange, Maybe SyncAction)
-    conv m which (fc, act) = case Map.lookup (filename (changeFS fc)) m of
-        Nothing -> (fc, act)
-        Just (Replaced fs d1 d2 on)
-            | on == which -> (Noop fs d1 d2, Nothing)
-            | otherwise   ->
-                let lostFs = changeFS fc
-                    d1' = if which == 1 then Absent lostFs else d1
-                    d2' = if which == 2 then Absent lostFs else d2
-                in (Added fs d1' d2', Just Receive)
-
-    isGoneSS :: SideState -> Bool
-    isGoneSS (SDeleted _) = True
-    isGoneSS _            = False
-
-    -- 本端"还持有这个链接"（存在且未变/新增/修改）
-    isHeldSS :: SideState -> Bool
-    isHeldSS (SNew _)       = True
-    isHeldSS (SUpdated _)   = True
-    isHeldSS (SUnchanged _) = True
-    isHeldSS _              = False
-
--- | 该端相对路径上是否还有节点（本地 lstat；远端用 getstat 探"在不在"）
-sideEntryExists :: Side -> FilePath -> IO Bool
-sideEntryExists (Lcl root) rel = entryExists (root </> rel)
-sideEntryExists (Rmt hh) rel = do
-    r <- call hh (Msg.cmd "getstat" [("path", Msg.str rel)])
-    return (case r of Right _ -> True; Left _ -> False)
 
 -- | 链接阶段刚在某端建/改了一个链接：把该端这个链接**子树**下的文件基线条目作废。
 --
