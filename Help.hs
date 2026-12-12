@@ -1,4 +1,4 @@
--- | @hsbisync help@（＝ @hsbisync --help@）的全部输出。
+-- | @hsbisync help@ 的全部输出。
 --
 --   纯文本 man 手册体例（用户 2026-10-08 定）：大写节标题顶格、正文缩进 5
 --   格、不用任何标记语法，强调用大写；行宽按终端列算（汉字算 2 列）不超过 79。
@@ -22,7 +22,8 @@ helpText = unlines
     , "                 [--unjail <root>]... [--no-confirm]"
     , "     hsbisync diff <profile>"
     , "     hsbisync profile"
-    , "     hsbisync help | --help"
+    , "     hsbisync help"
+    , "     hsbisync version"
     , ""
     , "DESCRIPTION"
     , "     把两个目录（本机与本机，或本机与 SSH 远端）双向同步成一致。"
@@ -31,7 +32,10 @@ helpText = unlines
     , ""
     , "SUBCOMMANDS"
     , "     help"
-    , "         打印本手册；--help 等价，内容逐字节相同。带多余参数报用法错误。"
+    , "         打印本手册。带多余参数报用法错误。"
+    , ""
+    , "     version"
+    , "         打印版本号（形如 hsbisync 0.5.4）。带多余参数报用法错误。"
     , ""
     , "     sync <profile>"
     , "         读 .bisync/<profile>/repo 里记的对端地址，同步当前目录。"

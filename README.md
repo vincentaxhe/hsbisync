@@ -19,7 +19,8 @@ SYNOPSIS
                  [--unjail <root>]... [--no-confirm]
      hsbisync diff <profile>
      hsbisync profile
-     hsbisync help | --help
+     hsbisync help
+     hsbisync version
 
 DESCRIPTION
      Keeps two directories identical in both directions: local to local, or
@@ -29,8 +30,11 @@ DESCRIPTION
 
 SUBCOMMANDS
      help
-         Print this manual; --help is equivalent and byte-identical. Extra
-         arguments are a usage error.
+         Print this manual. Extra arguments are a usage error.
+
+     version
+         Print the version (for example: hsbisync 0.5.4). Extra arguments
+         are a usage error.
 
      sync <profile>
          Read the peer address recorded in .bisync/<profile>/repo and sync the

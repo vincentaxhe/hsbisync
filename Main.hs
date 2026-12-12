@@ -18,8 +18,11 @@ import System.Posix.Files (readSymbolicLink)
 import System.Posix.Signals (Handler(Catch), installHandler, sigHUP, sigINT, sigTERM)
 
 import Data.List (sort)
+import Data.Version (showVersion)
 
 import qualified Data.Map as Map
+
+import Paths_hsbisync (version)
 
 import Data.Time (UTCTime, TimeZone)
 import Data.Time.Format (defaultTimeLocale, formatTime)
@@ -86,13 +89,15 @@ runMain = do
         "help" : rest
             | null rest    -> showHelp
             | otherwise    -> die "Usage: hsbisync help"
-        "--help" : rest
-            | null rest    -> showHelp
-            | otherwise    -> die "Usage: hsbisync --help"
+        "version" : rest
+            | null rest    -> putStrLn ("hsbisync " ++ showVersion version)
+            | otherwise    -> die "Usage: hsbisync version"
         "diff" : rest      -> cmdDiff rest
         "profile" : rest   -> cmdProfile rest
         "sync" : rest      -> syncCmd opts rest
-        _                  -> showHelp
+        []                 -> die "no command given; run 'hsbisync help' for usage"
+        c : _              -> die ("unknown command: " ++ c
+                                   ++ "; run 'hsbisync help' for usage")
 
 -- | 完整说明文在 Help.hs（单一维护点）；此处只负责分发。
 
