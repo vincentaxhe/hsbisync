@@ -347,7 +347,7 @@ syncFilePhases opts profile mTag mHost1 path1 mHost2 path2 = do
 
                 -- 阶段 6：列出最终动作、确认、执行（真正的传输与记录）
                 putStrLn "\n[6/6] Sync and record files ..."
-                showSummary pairs1''' pairs2'''
+                showSummary (length renames1 + length renames2) pairs1''' pairs2'''
                 showRenamePlans renames1 renames2
 
                 -- 只剩冲突时没有任何要执行的东西（'execute' 对冲突本就是空操作）
@@ -576,8 +576,8 @@ showRenamePlans :: [RenamePlan] -> [RenamePlan] -> IO ()
 showRenamePlans ps1 ps2 =
     let ps = ps1 ++ ps2
     in unless (null ps) $ do
-        putStrLn $ "\nRenaming instead of transferring (" ++ show (length ps) ++ "):"
-        forM_ ps $ \p -> putStrLn $ "  " ++ nameToPath (rpOld p)
+        putStrLn $ "\nMV (" ++ show (length ps) ++ "):"
+        forM_ ps $ \p -> putStrLn $ "  MV " ++ nameToPath (rpOld p)
                                      ++ " -> " ++ nameToPath (rpNew p)
 
 -- | 在本端执行一次改名，成功后把两端基线都记上：旧名删除、新名新增。
@@ -754,7 +754,7 @@ syncLinkPhase opts profile mTag mHost1 path1 mHost2 path2 = do
     if not hasWork
         then return True
         else do
-            showSummary pairs1' pairs2'
+            showSummary 0 pairs1' pairs2'
             -- 只剩冲突（要跳过的那些）时没有要执行的动作：不必确认，也不用起 helper，
             -- 列完清单直接结束（用户 2026-09-23 定，与文件阶段口径一致）——但结构没谈成，
             -- 返回 False，文件阶段不做。
@@ -921,15 +921,13 @@ kindState SKFile = FileKind
 kindState SKLink = LinkKind
 
 kindVerb :: SyncKind -> String
-kindVerb SKFile = "copy"
-kindVerb SKLink = "link"
+kindVerb _ = "ADD"
 
 kindDeleteVerb :: SyncKind -> String
-kindDeleteVerb SKFile = "rm"
-kindDeleteVerb SKLink = "unlink"
+kindDeleteVerb _ = "DEL"
 
 kindRenameVerb :: SyncKind -> String
-kindRenameVerb _ = "mv"
+kindRenameVerb _ = "MV"
 
 -- | 协议里的 "kind" 字段：文件与链接共用同一套命令（helper 侧只差"内容是什么/怎么落地"）
 kindName :: StateKind -> Msg.Value

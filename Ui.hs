@@ -174,10 +174,10 @@ showActionResult pairs1 pairs2 = do
         counts = Set.foldl' (\m (_, a) -> Map.insertWith (+) a (1 :: Int) m)
                             Map.empty uniq
         n a = Map.findWithDefault 0 a counts
-    putStrLn $ "  result: " ++ show (n RecordAdd)      ++ " record-add"
-                 ++ ", "      ++ show (n RecordDelete)   ++ " record-delete"
-                 ++ ", "      ++ show (n Remove)         ++ " delete"
-                 ++ ", "      ++ show (n Receive)        ++ " receive"
+    putStrLn $ "  result: " ++ show (n RecordAdd)      ++ " add"
+                 ++ ", "      ++ show (n RecordDelete)   ++ " del"
+                 ++ ", "      ++ show (n Remove)         ++ " DEL"
+                 ++ ", "      ++ show (n Receive)        ++ " ADD"
                  ++ ", "      ++ show (n Unsolvable)     ++ " conflict"
 
 -- | 确认前的动作摘要。**按 'Exe.execute' 的实际执行顺序分组**：
@@ -189,8 +189,8 @@ showActionResult pairs1 pairs2 = do
 --
 --   每组标题带条数：确认后执行阶段会逐条打出文件名，这份清单很容易被
 --   刷出屏幕；条数让用户事后还能对上「刚才到底答应了几件事」。
-showSummary :: [(FileChange, Maybe SyncAction)] -> [(FileChange, Maybe SyncAction)] -> IO ()
-showSummary pairs1 pairs2 = do
+showSummary :: Int -> [(FileChange, Maybe SyncAction)] -> [(FileChange, Maybe SyncAction)] -> IO ()
+showSummary nRenames pairs1 pairs2 = do
     -- 清单本身**全量打印**（保持原行为）：调用方要看完整动作清单。
     -- 这里只去掉重复的拼接：旧写法把 @pairs1 ++ pairs2@ 拼了三遍。
     let allPairs = pairs1 ++ pairs2
@@ -202,35 +202,35 @@ showSummary pairs1 pairs2 = do
         recDels = dedup [ f | (Del  fs _ _, Just RecordDelete) <- allPairs, let f = filename fs ]
         conf = dedup [ (f, d1, d2) | (Conflict fs d1 d2, Just Unsolvable) <- allPairs, let f = filename fs ]
 
-    -- 1. 仅记录：不动任何文件，只把"已经就是这个状态"写进基线
+    -- 1. 仅记录：不动任何文件，只把"已经就是这个状态"写进基线（小写）
     when (not (null recAdds)) $ do
-        putStrLn $ "\nRecording as added (" ++ show (length recAdds) ++ "):"
+        putStrLn $ "\nadd (" ++ show (length recAdds) ++ "):"
         forM_ recAdds $ \f ->
-            putStrLn $ "  - " ++ nameToPath f
+            putStrLn $ "  - add " ++ nameToPath f
     when (not (null recDels)) $ do
-        putStrLn $ "\nRecording as deleted (" ++ show (length recDels) ++ "):"
+        putStrLn $ "\ndel (" ++ show (length recDels) ++ "):"
         forM_ recDels $ \f ->
-            putStrLn $ "  - " ++ nameToPath f
+            putStrLn $ "  - del " ++ nameToPath f
 
-    -- 2. 删除
+    -- 2. 实际删除（大写）
     when (not (null del1)) $ do
-        putStrLn $ "\nroot1 will delete (" ++ show (length del1) ++ "):"
+        putStrLn $ "\nroot1 DEL (" ++ show (length del1) ++ "):"
         forM_ del1 $ \(f, d1, d2) ->
-            putStrLn $ "  - " ++ nameToPath f ++ "  [r1:" ++ sideStateLabel d1 ++ " r2:" ++ sideStateLabel d2 ++ "]"
+            putStrLn $ "  - DEL " ++ nameToPath f ++ "  [r1:" ++ sideStateLabel d1 ++ " r2:" ++ sideStateLabel d2 ++ "]"
     when (not (null del2)) $ do
-        putStrLn $ "\nroot2 will delete (" ++ show (length del2) ++ "):"
+        putStrLn $ "\nroot2 DEL (" ++ show (length del2) ++ "):"
         forM_ del2 $ \(f, d1, d2) ->
-            putStrLn $ "  - " ++ nameToPath f ++ "  [r1:" ++ sideStateLabel d1 ++ " r2:" ++ sideStateLabel d2 ++ "]"
+            putStrLn $ "  - DEL " ++ nameToPath f ++ "  [r1:" ++ sideStateLabel d1 ++ " r2:" ++ sideStateLabel d2 ++ "]"
 
-    -- 3. 传输
+    -- 3. 传输（大写）
     when (not (null add1)) $ do
-        putStrLn $ "\nroot1 will receive (root2 -> root1) (" ++ show (length add1) ++ "):"
+        putStrLn $ "\nroot1 ADD (root2 -> root1) (" ++ show (length add1) ++ "):"
         forM_ add1 $ \(f, d1, d2) ->
-            putStrLn $ "  - " ++ nameToPath f ++ "  [r1:" ++ sideStateLabel d1 ++ " r2:" ++ sideStateLabel d2 ++ "]"
+            putStrLn $ "  - ADD " ++ nameToPath f ++ "  [r1:" ++ sideStateLabel d1 ++ " r2:" ++ sideStateLabel d2 ++ "]"
     when (not (null add2)) $ do
-        putStrLn $ "\nroot2 will receive (root1 -> root2) (" ++ show (length add2) ++ "):"
+        putStrLn $ "\nroot2 ADD (root1 -> root2) (" ++ show (length add2) ++ "):"
         forM_ add2 $ \(f, d1, d2) ->
-            putStrLn $ "  - " ++ nameToPath f ++ "  [r1:" ++ sideStateLabel d1 ++ " r2:" ++ sideStateLabel d2 ++ "]"
+            putStrLn $ "  - ADD " ++ nameToPath f ++ "  [r1:" ++ sideStateLabel d1 ++ " r2:" ++ sideStateLabel d2 ++ "]"
 
     -- 4. 冲突：不会执行。放最后，与前面三组（会执行的）分开。
     when (not (null conf)) $ do
@@ -238,13 +238,17 @@ showSummary pairs1 pairs2 = do
         forM_ conf $ \(f, d1, d2) ->
             putStrLn $ "  - " ++ nameToPath f ++ "  [r1:" ++ sideStateLabel d1 ++ " r2:" ++ sideStateLabel d2 ++ "]"
 
-    -- Total 也按执行顺序列（仅记录 / 删除 / 传输），与上面四组同口径。
-    let nRecord = length recAdds + length recDels
+    -- Total 也按执行顺序列（仅记录 / 删除 / 传输 / 改名），与上面各组同口径。
+    let nAdd = length recAdds
+        nDel = length recDels
+        nRecord = nAdd + nDel
         nDelete = length del1 + length del2
         nTransfer = length add1 + length add2
-        total = nRecord + nDelete + nTransfer
+        total = nRecord + nDelete + nTransfer + nRenames
     putStrLn $ "\nTotal: " ++ show total ++ " operations"
-                 ++ " (" ++ show nRecord   ++ " record"
-                 ++ ", " ++ show nDelete   ++ " delete"
-                 ++ ", " ++ show nTransfer ++ " transfer)"
+                 ++ " (" ++ show nAdd      ++ " add"
+                 ++ ", " ++ show nDel      ++ " del"
+                 ++ ", " ++ show nDelete   ++ " DEL"
+                 ++ ", " ++ show nTransfer ++ " ADD"
+                 ++ ", " ++ show nRenames  ++ " MV)"
                  ++ ", " ++ show (length conf) ++ " conflicts"
