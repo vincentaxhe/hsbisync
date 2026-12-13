@@ -177,11 +177,13 @@ isEOF = catch (hLookAhead stdin >> return False) handler
 --   远端 helper 的 stdout 就是协议，不能自己打印，只能回报给主控端统一展示。
 cmdState :: FilePath -> StateKind -> IO ()
 cmdState root kind = do
-    (sts, rmdirs, links) <- currentKind kind root
+    (sts, rmdirs, links, rootLinks) <- currentKind kind root
     replyOk $ [ ("entries", Msg.raw (stateBuilder sts)) ]
            -- 文件阶段穿透后遇到的链接：主控据此用“链接方式”传输/删除它们。
            -- 链接阶段不产生这个字段（links 为空），字段缺失与空数组等价。
            ++ [ ("linkfiles", Msg.arr (map Msg.bytes links)) | not (null links) ]
+           -- 第一层指向目录的链接（穿透入口）：主控用它给 rename 配对分边。
+           ++ [ ("linkroots", Msg.arr (map Msg.bytes rootLinks)) | not (null rootLinks) ]
            ++ [ ("rmdir", Msg.arr [ Msg.obj [(p, Msg.JBool ok)] | (p, ok) <- rmdirs ])
               | not (null rmdirs) ]
 
@@ -200,9 +202,9 @@ cmdLast root mTag kind = do
 entries :: [FileState] -> [(String, Msg.Value)]
 entries st = [("entries", Msg.raw (stateBuilder st))]
 
-currentKind :: StateKind -> FilePath -> IO ([FileState], [(FilePath, Bool)], [BS.ByteString])
+currentKind :: StateKind -> FilePath -> IO ([FileState], [(FilePath, Bool)], [BS.ByteString], [BS.ByteString])
 currentKind FileKind root = currentStateWith True root
-currentKind LinkKind root = (\s -> (s, [], [])) <$> currentLinkState root
+currentKind LinkKind root = (\s -> (s, [], [], [])) <$> currentLinkState root
 
 -- ============================================================================
 -- ADD / DELETE / UNLINK

@@ -145,7 +145,7 @@ readIgnore root = do
 --
 --   **只读**：不会改动文件树（@hsbisync diff@ 用的就是它）。
 currentState :: FilePath -> IO [FileState]
-currentState root = (\(fs, _, _) -> fs) <$> currentStateWith False root
+currentState root = (\(fs, _, _, _) -> fs) <$> currentStateWith False root
 
 -- | 扫描 root 目录：返回（文件的 FileState 列表, 本次**每一次 rmdir 尝试**）。
 --
@@ -162,14 +162,14 @@ currentState root = (\(fs, _, _) -> fs) <$> currentStateWith False root
 --   （竞态 / 挂载点 EBUSY / 权限 / 只读文件系统），由主控端上报，不在这里吞掉。
 --
 --   同步流程用 @cleanup = True@；只读预览（diff）用 'currentState'。
-currentStateWith :: Bool -> FilePath -> IO ([FileState], [(FilePath, Bool)], [BS.ByteString])
+currentStateWith :: Bool -> FilePath -> IO ([FileState], [(FilePath, Bool)], [BS.ByteString], [BS.ByteString])
 currentStateWith cleanup root = do
     ign <- readIgnore root
     mRootId <- dirIdent root
     let seed = maybe [] (:[]) mRootId
     res <- scanRelFrom cleanup False seed root root "" BS.empty ign
     -- 文件条目在扫描时就构造好了（'fileStateOf'），这里不再逐条重查 / 转换
-    return (srFiles res, srRmdir res, srLinks res)
+    return (srFiles res, srRmdir res, srLinks res, srLinkRoots res)
 
 -- | 把 stat 结果就地变成 'FileState'（扫描时调用，避免把 FileStatus 留在列表里）
 fileStateOf :: BS.ByteString -> FileStatus -> FileState
@@ -252,16 +252,17 @@ classifyEntry inLink path = do
 --   @srRmdir@ 里出现 @False@ 意味着"预期必然成功"没有成立 —— 那是一个信号，
 --   原样上报给主控端告警，不在这里抹掉。
 data ScanResult = ScanResult
-    { srFiles   :: [FileState]            -- ^ 本目录及其子树里的文件（相对 root 的名字）+ 属性
-    , srRmdir   :: [(FilePath, Bool)]     -- ^ 发起过的 rmdir：相对路径 + 是否真的删掉（深 → 浅）
-    , srRemoved :: Bool                   -- ^ 本目录**自身**是否刚被删掉
-    , srLinks   :: [BS.ByteString]        -- ^ 文件阶段里“穿透后遇到的链接”的相对路径
+    { srFiles    :: [FileState]            -- ^ 本目录及其子树里的文件（相对 root 的名字）+ 属性
+    , srRmdir    :: [(FilePath, Bool)]     -- ^ 发起过的 rmdir：相对路径 + 是否真的删掉（深 → 浅）
+    , srRemoved  :: Bool                   -- ^ 本目录**自身**是否刚被删掉
+    , srLinks    :: [BS.ByteString]        -- ^ 文件阶段里“穿透后遇到的链接”的相对路径
+    , srLinkRoots :: [BS.ByteString]       -- ^ 第一层指向目录的链接（穿透入口），用于 rename 边界
     }
 
 -- | 空结果：软链接环 / 扫描期间消失 —— 没有文件，也没发起过 rmdir，自身不视为已删
 --   （那些条目还留在盘上，所以上层目录不该被判空）
 emptyScan :: ScanResult
-emptyScan = ScanResult [] [] False []
+emptyScan = ScanResult [] [] False [] []
 
 -- | rmdir 一个**已判定为空**的目录；返回是否真的删掉了。
 --
@@ -325,11 +326,12 @@ scanRelFrom cleanup inLink visited root dir relDirStr relDirBS ignoreRules = do
         items    = zip (zip4 fullPaths relStrs relBSs kinds) ignored
         -- 一次遍历 items，严格累加四个结果：避免 items 被多个惰性列表推导
         -- 共享、整份保留；也避免文件条目以 thunk 形式堆到最后才求值。
-        (anyStaying, dirsRev, filesRev, linksRev) = foldl' step (False, [], [], []) items
+        (anyStaying, dirsRev, filesRev, linksRev, rootsRev) = foldl' step (False, [], [], [], []) items
         dirs      = reverse dirsRev       -- 递归子目录：完整路径 + 两条相对路径
         fileStats = reverse filesRev      -- 直接就是 [FileState]
         files     = fileStats
         linkNames = reverse linksRev      -- 穿透后遇到的链接（相对路径）
+        linkRoots = reverse rootsRev      -- 第一层指向目录的链接（穿透入口）
 
     subs <- mapM descend dirs
     let relFiles  = fileStats
@@ -353,23 +355,25 @@ scanRelFrom cleanup inLink visited root dir relDirStr relDirBS ignoreRules = do
             else return (False, [])
 
     return ScanResult
-        { srFiles   = concatMap srFiles subs ++ relFiles
-        , srRmdir   = rmdirSub ++ rmdirSelf      -- 深 → 浅：子目录先删，父目录才可能空
-        , srRemoved = removed
-        , srLinks   = concatMap srLinks subs ++ linkNames
+        { srFiles    = concatMap srFiles subs ++ relFiles
+        , srRmdir    = rmdirSub ++ rmdirSelf      -- 深 → 浅：子目录先删，父目录才可能空
+        , srRemoved  = removed
+        , srLinks    = concatMap srLinks subs ++ linkNames
+        , srLinkRoots = concatMap srLinkRoots subs ++ linkRoots
         }
   where
-    -- 一次遍历 items：累积“是否有留在盘上的条目”、递归目录、文件条目、链接条目。
+    -- 一次遍历 items：累积“是否有留在盘上的条目”、递归目录、文件条目、链接条目、顶层链接。
     -- 严格累加（BangPatterns + foldl'），不留下 thunk 链。
-    step (!anyS, !ds, !fs, !ls) ((fp, relS, relB, (k, mfs, linked)), ign)
-        | ign || k == SkipEntry = (True, ds, fs, ls)
-        | k == DirEntry         = (anyS, (fp, relS, relB, linked) : ds, fs, ls)
+    step (!anyS, !ds, !fs, !ls, !rs) ((fp, relS, relB, (k, mfs, linked)), ign)
+        | ign || k == SkipEntry = (True, ds, fs, ls, rs)
+        | k == DirEntry         = (anyS, (fp, relS, relB, linked) : ds, fs, ls,
+                                   if linked then relB : rs else rs)
         | k == NestedLinkEntry  = case mfs of
-            Just stt -> (anyS, ds, fileStateOf relB stt : fs, relB : ls)
-            Nothing  -> (anyS, ds, fs, ls)
+            Just stt -> (anyS, ds, fileStateOf relB stt : fs, relB : ls, rs)
+            Nothing  -> (anyS, ds, fs, ls, rs)
         | otherwise = case mfs of
-            Just stt -> (anyS, ds, fileStateOf relB stt : fs, ls)
-            Nothing  -> (anyS, ds, fs, ls)
+            Just stt -> (anyS, ds, fileStateOf relB stt : fs, ls, rs)
+            Nothing  -> (anyS, ds, fs, ls, rs)
 
     -- 进入子目录：环检测；若这个目录是从链接穿透得来的，后续一律 inLink=True。
     descend (d, relS, relB, linked) = do

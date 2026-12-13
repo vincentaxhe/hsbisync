@@ -5,7 +5,7 @@ import Control.Concurrent.Async (concurrently)
 import Control.Exception (ErrorCall, IOException, bracket, catch, displayException, try)
 import Control.Monad (filterM, forM, forM_, unless, when)
 import Data.Char (toLower)
-import Data.Maybe (fromMaybe, isJust)
+import Data.Maybe (fromMaybe, isJust, listToMaybe)
 import qualified Data.Map as Map
 import qualified Data.Set as Set
 import System.Directory (canonicalizePath, createDirectoryIfMissing, doesFileExist)
@@ -296,7 +296,7 @@ syncFilePhases opts profile mTag mHost1 path1 mHost2 path2 = do
     --   输出（用户 2026-09-22）：不统计条数 —— 想看变化看第 5 步的初步统计，
     --   这一步只留阶段标题。
     putStrLn "\n[4/6] Reading states ..."
-    ((_label1, (last1, cur1), rmdir1, _, links1), (_label2, (last2, cur2), rmdir2, _, links2)) <-
+    ((_label1, (last1, cur1), rmdir1, _, links1, roots1), (_label2, (last2, cur2), rmdir2, _, links2, roots2)) <-
         concurrently (readSideK SKFile mTag mHost1 path1) (readSideK SKFile mTag mHost2 path2)
 
     -- 第 4 步的收尾：扫描本来就要进入/查看/离开每一个目录，空判定是顺带得出的，
@@ -342,8 +342,8 @@ syncFilePhases opts profile mTag mHost1 path1 mHost2 path2 = do
                 -- 重命名检测：放在内容校验之后 —— 上一步已经消掉了“内容其实相同”
                 -- 的假传输；这里再对“本端要删的旧名 vs 要收的新名”做同样的
                 -- BLAKE3 比较，命中就只改名、不搬字节。无状态，不碰基线。
-                (renames1, pairs1''') <- detectRenames side1 side2 linkSetAll pairs1''
-                (renames2, pairs2''') <- detectRenames side2 side1 linkSetAll pairs2''
+                (renames1, pairs1''') <- detectRenames side1 side2 roots1 linkSetAll pairs1''
+                (renames2, pairs2''') <- detectRenames side2 side1 roots2 linkSetAll pairs2''
 
                 -- 阶段 6：列出最终动作、确认、执行（真正的传输与记录）
                 putStrLn "\n[6/6] Sync and record files ..."
@@ -503,10 +503,11 @@ data RenamePlan = RenamePlan
 --   无状态：不读也不写任何基线字段，每轮现算；不涉及 inode。
 detectRenames
     :: Side -> Side                                  -- ^ self（动作执行端）、other
+    -> [BS.ByteString]                               -- ^ 第一层目录链接（rename 边界）
     -> Set.Set BS.ByteString                         -- ^ 深层链接（不参与 rename 配对）
     -> [(FileChange, Maybe SyncAction)]
     -> IO ([RenamePlan], [(FileChange, Maybe SyncAction)])
-detectRenames self other linkSet pairs
+detectRenames self other roots linkSet pairs
     | null dels || null adds   = return ([], pairs)
     | otherwise = do
         let delBySize = Map.fromListWith (++) [ (size fs, [(n, fs)]) | (n, fs) <- dels ]
@@ -536,32 +537,39 @@ detectRenames self other linkSet pairs
                                 _                            -> True
                         return (plans, filter keep pairs)
   where
+    -- 路径属于哪个“顶层链接”。Nothing = 不经过链接的真实路径。
+    -- rename 只在同一归属内配对：链接里的改名不会跨到真实目录，反之亦然。
+    linkOf name = listToMaybe
+        [ r | r <- roots, (r <> B8.singleton '/') `BS.isPrefixOf` name ]
+
     dels = [ (filename fs, fs) | (Del fs _ _, Just Remove) <- pairs
                                , not (Set.member (filename fs) linkSet) ]
     adds = [ (filename fs, fs) | (Added fs _ _, Just Receive) <- pairs
                                , not (Set.member (filename fs) linkSet) ]
 
-    -- 同一 size 的候选：用批量取到的两端哈希按 (size, 哈希) 配对；
+    -- 同一 size、同一链接归属的候选：用批量取到的哈希按 (size, 哈希) 配对；
     -- 一个哈希值只消费一个接收条目（同内容多个新名时，其余走正常传输）。
     matchSize delBySize addBySize sz dh ah =
         let ds = Map.findWithDefault [] sz delBySize
             as = Map.findWithDefault [] sz addBySize
             addMap = Map.fromListWith (++)
-                [ (h, [(n, fs)]) | (n, fs) <- as
-                                 , Just h <- [Map.lookup (nameToPath n) ah] ]
+                [ ((h, linkOf n), [(n, fs)]) | (n, fs) <- as
+                                             , Just h <- [Map.lookup (nameToPath n) ah] ]
             delHashes = [ (n, fs, Map.lookup (nameToPath n) dh) | (n, fs) <- ds ]
         in go delHashes addMap []
 
     go [] _ acc = acc
     go ((n, _fs, mh) : rest) addMap acc = case mh of
         Nothing -> go rest addMap acc
-        Just h -> case Map.lookup h addMap of
-            Just ((an, afs) : more) ->
-                let addMap' = if null more then Map.delete h addMap
-                                           else Map.insert h more addMap
-                in go rest addMap'
-                      (RenamePlan n an (mode afs) (posixSecs (mtime afs)) : acc)
-            _ -> go rest addMap acc
+        Just h ->
+            let key = (h, linkOf n)
+            in case Map.lookup key addMap of
+                Just ((an, afs) : more) ->
+                    let addMap' = if null more then Map.delete key addMap
+                                               else Map.insert key more addMap
+                    in go rest addMap'
+                          (RenamePlan n an (mode afs) (posixSecs (mtime afs)) : acc)
+                _ -> go rest addMap acc
 
 -- | 确认之前把 rename 计划列出来：用户看到的“最终动作”里必须包含它。
 showRenamePlans :: [RenamePlan] -> [RenamePlan] -> IO ()
@@ -719,7 +727,7 @@ syncLinkPhase
     -> Maybe String -> FilePath -> Maybe String -> FilePath -> IO Bool
 syncLinkPhase opts profile mTag mHost1 path1 mHost2 path2 = do
     putStrLn "\n[3/6] Syncing symlinks ..."
-    ((_label1, (last1, cur1), _, tombs1, _), (_label2, (last2, cur2), _, tombs2, _)) <-
+    ((_label1, (last1, cur1), _, tombs1, _, _), (_label2, (last2, cur2), _, tombs2, _, _)) <-
         concurrently (readSideK SKLink mTag mHost1 path1) (readSideK SKLink mTag mHost2 path2)
 
     -- 链接的删除要能再传播一步：本轮读状态时被 link_deleted 抹掉的墓碑，若对端
@@ -937,23 +945,23 @@ kindName LinkKind = Msg.str "link"
 --   它们被当作条目同步，但传输/删除要用链接的方式。
 readSideK
     :: SyncKind -> Maybe String -> Maybe String -> FilePath
-    -> IO (String, ([FileState], [FileState]), [(FilePath, Bool)], [FileState], [BS.ByteString])
+    -> IO (String, ([FileState], [FileState]), [(FilePath, Bool)], [FileState], [BS.ByteString], [BS.ByteString])
 readSideK kind mTag mHost path =
     case mHost of
         Nothing -> do
             (l, tombs) <- case kind of
                 SKFile -> (\s -> (s, [])) <$> lastStateKind FileKind path mTag
                 SKLink -> lastStateKindT LinkKind path mTag
-            (c, rmdirs, links) <- case kind of
+            (c, rmdirs, links, rootLinks) <- case kind of
                 SKFile -> currentStateWith True path
-                SKLink -> (\s -> (s, [], [])) <$> currentLinkState path
-            return ("local", (l, c), rmdirs, tombs, links)
+                SKLink -> (\s -> (s, [], [], [])) <$> currentLinkState path
+            return ("local", (l, c), rmdirs, tombs, links, rootLinks)
         Just host -> do
             hh <- spawnHelper host path (fromMaybe "" mTag)
-            (l, _, tombs, _)      <- getHelperStates hh "last"  (kindState kind)
-            (c, rmdirs, _, links) <- getHelperStates hh "state" (kindState kind)
+            (l, _, tombs, _, _)         <- getHelperStates hh "last"  (kindState kind)
+            (c, rmdirs, _, links, rootLinks) <- getHelperStates hh "state" (kindState kind)
             destroyHelper hh
-            return ("ssh " ++ host, (l, c), rmdirs, tombs, links)
+            return ("ssh " ++ host, (l, c), rmdirs, tombs, links, rootLinks)
 
 -- | 读对端状态：which = "state"（本次扫描）或 "last"（上次基线）
 --
@@ -963,7 +971,7 @@ readSideK kind mTag mHost path =
 --   （本轮被 deleted 抹掉的条目，形状同 @entries@）。
 getHelperStates
     :: HelperHandle -> String -> StateKind
-    -> IO ([FileState], [(FilePath, Bool)], [FileState], [BS.ByteString])
+    -> IO ([FileState], [(FilePath, Bool)], [FileState], [BS.ByteString], [BS.ByteString])
 getHelperStates hh which kind = do
     r <- call hh (Msg.cmd which [("kind", kindName kind)])
     case r of
@@ -972,10 +980,11 @@ getHelperStates hh which kind = do
             Just e  -> return ( parseStateValue e
                               , Msg.fieldBools "rmdir" v
                               , maybe [] parseStateValue (Msg.field "tombstones" v)
-                              , parseNameList (Msg.field "linkfiles" v) )
+                              , parseNameList (Msg.field "linkfiles" v)
+                              , parseNameList (Msg.field "linkroots" v) )
             Nothing -> fatal (which ++ ": response has no \"entries\"")
   where
-    -- @linkfiles@ 是一个字节串数组（相对路径）；缺失 = 空列表。
+    -- @linkfiles@ / @linkroots@ 是字节串数组（相对路径）；缺失 = 空列表。
     parseNameList v = case v >>= Msg.asArr of
         Just xs -> [ b | x <- xs, Just b <- [Msg.asStr x] ]
         Nothing -> []

@@ -200,7 +200,9 @@ SYNC PROCEDURE
          to be received have the same size and the BLAKE3 check above says
          their contents match, the local file is simply renamed to the new
          name; no content is transferred. On a remote end the same happens
-         through the helper's move command.
+         through the helper's move command. Pairing only happens within the
+         same link context: a file under a traversed symlink is never paired
+         with one outside it, and vice versa.
          Writes to disk are atomic: a .hsbisync-tmp<pid>-<seq>.tmp file is
          created in the target's directory, given the right mode and mtime, and
          renamed onto the target name only after the hash check passes.
