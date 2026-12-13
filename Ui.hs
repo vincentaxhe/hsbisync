@@ -16,16 +16,19 @@ module Ui
     , showStats
     , showActionResult
     , showSummary
+    , askReview
     ) where
 
-import Control.Monad (forM_, unless, when)
+import Control.Monad (forM_, unless)
+import Data.Char (isSpace)
 import Data.Maybe (fromMaybe)
+import System.IO (isEOF)
 import qualified Data.ByteString as BS
 import qualified Data.Map as Map
 import qualified Data.Set as Set
 
 import Arg (Root(..), rootLabel)
-import State (FileChange(..), FileState(..), filename, nameToPath, dedup)
+import State (FileChange(..), FileState(..), SideState, filename, nameToPath, dedup)
 import Sync (SyncAction(..), SideStats(..), sideStateLabel)
 
 -- | 程序标题：总是最先打印（在任何检查、握手、建目录之前）
@@ -189,66 +192,121 @@ showActionResult pairs1 pairs2 = do
 --
 --   每组标题带条数：确认后执行阶段会逐条打出文件名，这份清单很容易被
 --   刷出屏幕；条数让用户事后还能对上「刚才到底答应了几件事」。
-showSummary :: Int -> [(FileChange, Maybe SyncAction)] -> [(FileChange, Maybe SyncAction)] -> IO ()
-showSummary nRenames pairs1 pairs2 = do
-    -- 清单本身**全量打印**（保持原行为）：调用方要看完整动作清单。
-    -- 这里只去掉重复的拼接：旧写法把 @pairs1 ++ pairs2@ 拼了三遍。
+showSummary :: [(FilePath, FilePath)] -> [(FileChange, Maybe SyncAction)] -> [(FileChange, Maybe SyncAction)] -> IO ()
+showSummary mvs pairs1 pairs2 =
+    let v = summaryView mvs pairs1 pairs2
+    in do mapM_ (`showSummaryPart` v) "adMADc"
+          showTotal v
+
+-- | 摘要的提取结果：一次提取，供“全部展示 / 单组展示 / Total”复用。
+data SummaryView = SummaryView
+    { svRecAdds :: [FilePath]
+    , svRecDels :: [FilePath]
+    , svMVs     :: [(FilePath, FilePath)]
+    , svAdd1    :: [(FilePath, SideState, SideState)]
+    , svAdd2    :: [(FilePath, SideState, SideState)]
+    , svDel1    :: [(FilePath, SideState, SideState)]
+    , svDel2    :: [(FilePath, SideState, SideState)]
+    , svConf    :: [(FilePath, SideState, SideState)]
+    }
+
+summaryView :: [(FilePath, FilePath)]
+            -> [(FileChange, Maybe SyncAction)] -> [(FileChange, Maybe SyncAction)]
+            -> SummaryView
+summaryView mvs pairs1 pairs2 =
     let allPairs = pairs1 ++ pairs2
-        add1 = [ (f, d1, d2) | (Added    fs d1 d2, Just Receive) <- pairs1, let f = filename fs ]
-        del1 = [ (f, d1, d2) | (Del  fs d1 d2, Just Remove)  <- pairs1, let f = filename fs ]
-        add2 = [ (f, d1, d2) | (Added    fs d1 d2, Just Receive) <- pairs2, let f = filename fs ]
-        del2 = [ (f, d1, d2) | (Del  fs d1 d2, Just Remove)  <- pairs2, let f = filename fs ]
-        recAdds = dedup [ f | (Noop fs _ _, Just RecordAdd)    <- allPairs, let f = filename fs ]
-        recDels = dedup [ f | (Del  fs _ _, Just RecordDelete) <- allPairs, let f = filename fs ]
-        conf = dedup [ (f, d1, d2) | (Conflict fs d1 d2, Just Unsolvable) <- allPairs, let f = filename fs ]
+    in SummaryView
+        { svRecAdds = map nameToPath
+            (dedup [ f | (Noop fs _ _, Just RecordAdd) <- allPairs, let f = filename fs ])
+        , svRecDels = map nameToPath
+            (dedup [ f | (Del fs _ _, Just RecordDelete) <- allPairs, let f = filename fs ])
+        , svMVs = mvs
+        , svAdd1 = [ (nameToPath (filename fs), d1, d2)
+                   | (Added fs d1 d2, Just Receive) <- pairs1 ]
+        , svAdd2 = [ (nameToPath (filename fs), d1, d2)
+                   | (Added fs d1 d2, Just Receive) <- pairs2 ]
+        , svDel1 = [ (nameToPath (filename fs), d1, d2)
+                   | (Del fs d1 d2, Just Remove) <- pairs1 ]
+        , svDel2 = [ (nameToPath (filename fs), d1, d2)
+                   | (Del fs d1 d2, Just Remove) <- pairs2 ]
+        , svConf = map (\(f, d1, d2) -> (nameToPath f, d1, d2))
+            (dedup [ (f, d1, d2) | (Conflict fs d1 d2, Just Unsolvable) <- allPairs
+                                  , let f = filename fs ])
+        }
 
-    -- 1. 仅记录：不动任何文件，只把"已经就是这个状态"写进基线（小写）
-    when (not (null recAdds)) $ do
-        putStrLn $ "\nadd (" ++ show (length recAdds) ++ "):"
-        forM_ recAdds $ \f ->
-            putStrLn $ "  - add " ++ nameToPath f
-    when (not (null recDels)) $ do
-        putStrLn $ "\ndel (" ++ show (length recDels) ++ "):"
-        forM_ recDels $ \f ->
-            putStrLn $ "  - del " ++ nameToPath f
+-- | 只打印某一组（交互按键用）：a add / d del / M MV / A ADD / D DEL / c conflicts
+showSummaryPart :: Char -> SummaryView -> IO ()
+showSummaryPart c v = case c of
+    'a' -> list "add" (map (\p -> "  - add " ++ p) (svRecAdds v))
+    'd' -> list "del" (map (\p -> "  - del " ++ p) (svRecDels v))
+    'M' -> list "MV" [ "  - MV " ++ o ++ " -> " ++ n | (o, n) <- svMVs v ]
+    'A' -> do
+        dir "root1 ADD (root2 -> root1)" "ADD" (svAdd1 v)
+        dir "root2 ADD (root1 -> root2)" "ADD" (svAdd2 v)
+    'D' -> do
+        dir "root1 DEL" "DEL" (svDel1 v)
+        dir "root2 DEL" "DEL" (svDel2 v)
+    'c' -> dir "Conflicts (will skip)" "" (svConf v)
+    _   -> return ()
+  where
+    list title xs = unless (null xs) $ do
+        putStrLn $ "\n" ++ title ++ " (" ++ show (length xs) ++ "):"
+        mapM_ putStrLn xs
 
-    -- 2. 实际删除（大写）
-    when (not (null del1)) $ do
-        putStrLn $ "\nroot1 DEL (" ++ show (length del1) ++ "):"
-        forM_ del1 $ \(f, d1, d2) ->
-            putStrLn $ "  - DEL " ++ nameToPath f ++ "  [r1:" ++ sideStateLabel d1 ++ " r2:" ++ sideStateLabel d2 ++ "]"
-    when (not (null del2)) $ do
-        putStrLn $ "\nroot2 DEL (" ++ show (length del2) ++ "):"
-        forM_ del2 $ \(f, d1, d2) ->
-            putStrLn $ "  - DEL " ++ nameToPath f ++ "  [r1:" ++ sideStateLabel d1 ++ " r2:" ++ sideStateLabel d2 ++ "]"
+    dir title prefix xs = unless (null xs) $ do
+        putStrLn $ "\n" ++ title ++ " (" ++ show (length xs) ++ "):"
+        forM_ xs $ \(f, d1, d2) ->
+            putStrLn $ "  - " ++ lead prefix ++ f
+                        ++ "  [r1:" ++ sideStateLabel d1
+                        ++ " r2:" ++ sideStateLabel d2 ++ "]"
+    lead "" = ""
+    lead w  = w ++ " "
 
-    -- 3. 传输（大写）
-    when (not (null add1)) $ do
-        putStrLn $ "\nroot1 ADD (root2 -> root1) (" ++ show (length add1) ++ "):"
-        forM_ add1 $ \(f, d1, d2) ->
-            putStrLn $ "  - ADD " ++ nameToPath f ++ "  [r1:" ++ sideStateLabel d1 ++ " r2:" ++ sideStateLabel d2 ++ "]"
-    when (not (null add2)) $ do
-        putStrLn $ "\nroot2 ADD (root1 -> root2) (" ++ show (length add2) ++ "):"
-        forM_ add2 $ \(f, d1, d2) ->
-            putStrLn $ "  - ADD " ++ nameToPath f ++ "  [r1:" ++ sideStateLabel d1 ++ " r2:" ++ sideStateLabel d2 ++ "]"
-
-    -- 4. 冲突：不会执行。放最后，与前面三组（会执行的）分开。
-    when (not (null conf)) $ do
-        putStrLn $ "\nConflicts (will skip) (" ++ show (length conf) ++ "):"
-        forM_ conf $ \(f, d1, d2) ->
-            putStrLn $ "  - " ++ nameToPath f ++ "  [r1:" ++ sideStateLabel d1 ++ " r2:" ++ sideStateLabel d2 ++ "]"
-
-    -- Total 也按执行顺序列（仅记录 / 删除 / 传输 / 改名），与上面各组同口径。
-    let nAdd = length recAdds
-        nDel = length recDels
-        nRecord = nAdd + nDel
-        nDelete = length del1 + length del2
-        nTransfer = length add1 + length add2
-        total = nRecord + nDelete + nTransfer + nRenames
+-- | 只打印 Total 行（交互按键后重新展示时用；与 Proceed 相邻）。
+showTotal :: SummaryView -> IO ()
+showTotal v = do
+    let nAdd = length (svRecAdds v)
+        nDel = length (svRecDels v)
+        nMV  = length (svMVs v)
+        nADD = length (svAdd1 v) + length (svAdd2 v)
+        nDEL = length (svDel1 v) + length (svDel2 v)
+        total = nAdd + nDel + nMV + nADD + nDEL
     putStrLn $ "\nTotal: " ++ show total ++ " operations"
-                 ++ " (" ++ show nAdd      ++ " add"
-                 ++ ", " ++ show nDel      ++ " del"
-                 ++ ", " ++ show nDelete   ++ " DEL"
-                 ++ ", " ++ show nTransfer ++ " ADD"
-                 ++ ", " ++ show nRenames  ++ " MV)"
-                 ++ ", " ++ show (length conf) ++ " conflicts"
+                 ++ " (" ++ show nAdd ++ " add"
+                 ++ ", " ++ show nDel ++ " del"
+                 ++ ", " ++ show nMV  ++ " MV"
+                 ++ ", " ++ show nADD ++ " ADD"
+                 ++ ", " ++ show nDEL ++ " DEL)"
+                 ++ ", " ++ show (length (svConf v)) ++ " conflicts"
+
+-- | 文件阶段的确认：读整行；y 执行、c 取消，a/d/M/A/D 重新展示对应分组。
+--   Total 与 Proceed 紧贴：每次按键后都先打 Total，再打提示。
+askReview
+    :: [(FilePath, FilePath)]
+    -> [(FileChange, Maybe SyncAction)] -> [(FileChange, Maybe SyncAction)]
+    -> IO Bool
+askReview mvs pairs1 pairs2 = do
+    let v = summaryView mvs pairs1 pairs2
+    prompt
+    loop v
+  where
+    prompt = putStrLn "Proceed? [y/N]  (a add, d del, M MV, A ADD, D DEL, c conflict, n cancel)"
+
+    loop v = do
+        eof <- isEOF
+        if eof
+            then return False
+            else do
+                line <- getLine
+                case trim line of
+                    "y" -> return True
+                    "n" -> return False
+                    "a" -> showSummaryPart 'a' v >> showTotal v >> prompt >> loop v
+                    "d" -> showSummaryPart 'd' v >> showTotal v >> prompt >> loop v
+                    "M" -> showSummaryPart 'M' v >> showTotal v >> prompt >> loop v
+                    "A" -> showSummaryPart 'A' v >> showTotal v >> prompt >> loop v
+                    "D" -> showSummaryPart 'D' v >> showTotal v >> prompt >> loop v
+                    "c" -> showSummaryPart 'c' v >> showTotal v >> prompt >> loop v
+                    _   -> prompt >> loop v
+
+    trim = reverse . dropWhile isSpace . reverse . dropWhile isSpace

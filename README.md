@@ -14,9 +14,9 @@ NAME
 
 SYNOPSIS
      hsbisync sync <profile> [--jail <root>]... [--unjail <root>]...
-                 [--no-confirm]
+                 [--dryrun]
      hsbisync sync <profile> <root1> <root2> [--jail <root>]...
-                 [--unjail <root>]... [--no-confirm]
+                 [--unjail <root>]... [--dryrun]
      hsbisync diff <profile>
      hsbisync profile
      hsbisync help
@@ -71,7 +71,8 @@ SUBCOMMANDS
          and forth: the table --jail creates is empty, so switching back means
          rebuilding the links by hand.
 
-         Option --no-confirm: answer y at every confirmation (scripts, no tty).
+         Option --dryrun: stop right before the confirmation, after printing
+         the full action list; nothing is transferred, deleted or recorded.
 
      diff <profile>
          Read-only preview: changes of the current directory relative to the

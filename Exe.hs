@@ -4,16 +4,14 @@ import Fail (fatal)
 import Control.Concurrent.Async (concurrently)
 import Control.Exception (ErrorCall, IOException, bracket, catch, displayException, try)
 import Control.Monad (filterM, forM, forM_, unless, when)
-import Data.Char (toLower)
+import Data.Char (isSpace)
 import Data.Maybe (fromMaybe, isJust, listToMaybe)
 import qualified Data.Map as Map
 import qualified Data.Set as Set
 import System.Directory (canonicalizePath, createDirectoryIfMissing, doesFileExist)
 import System.FilePath ((</>))
 import System.IO
-    ( IOMode(ReadMode), hClose, hFileSize, hFlush, openBinaryFile, stdout, stdin
-    , hSetEcho, hSetBuffering, BufferMode(..)
-    , hReady
+    ( IOMode(ReadMode), hClose, hFileSize, hFlush, isEOF, openBinaryFile, stdout
     )
 import System.Posix.User (getEffectiveUserName)
 import qualified Data.Text as T (pack, unpack)
@@ -27,7 +25,7 @@ import Connect (destroyHelper, handshakeInfo, prepareRemotes, spawnHelper)
 import Ui
     ( showPrepare, changeName
     , showGroupFor, CandKind(..), showRmdirResults, showStats
-    , showActionResult, showSummary )
+    , showActionResult, showSummary, askReview )
 import qualified LinkTable
 import State
     ( FileState(..), FileChange(..), StateKind(..)
@@ -77,7 +75,7 @@ data RootSource = RootsGiven | RootsFromRepo
 data Opts = Opts
     { optJail        :: [String]   -- ^ @--jail <root>@：该端确保有链接表
     , optUnjail      :: [String]   -- ^ @--unjail <root>@：该端删掉链接表
-    , optAutoConfirm :: Bool       -- ^ @--no-confirm@：所有确认自动答 y
+    , optDryRun      :: Bool       -- ^ @--dryrun@：只展示到确认前，不执行
     }
 
 -- | 默认：什么都不指定（正常确认、不动链接表）
@@ -278,9 +276,11 @@ runSync opts srcKind profile root1 root2 = do
     if linksAgreed
         then do
             syncFilePhases opts profile mTag mHost1 path1 mHost2 path2
-            putStrLn "\nSync complete."
+            putStrLn (if optDryRun opts then "\nDry run complete." else "\nSync complete.")
         else
-            putStrLn "\nSymlinks not in sync; stopping before the file phase."
+            putStrLn (if optDryRun opts
+                         then "\nDry run complete."
+                         else "\nSymlinks not in sync; stopping before the file phase.")
 
 -- | 第 4~6 步：读状态 → 计算动作 → 执行。
 --
@@ -309,12 +309,32 @@ syncFilePhases opts profile mTag mHost1 path1 mHost2 path2 = do
     -- 不再逐条线性重找（那是 O(n²)）。惰性：不会走到的路径就不会建索引。
     let idx1 = indexStates cur1
         idx2 = indexStates cur2
+        keys1 = Map.keys idx1
+        keys2 = Map.keys idx2
+        linkSet1 = Set.fromList links1
+        linkSet2 = Set.fromList links2
+        hasUnder keys p = any (\n -> n == p || B8.isPrefixOf (p <> B8.singleton '/') n) keys
+        -- 同一路径，一端是深层链接、另一端不是（真实目录/文件）：
+        -- 结构已经不一致，不能把链接传给已有目录，也不该把链接内容当删除。
+        linkClashes = [ p | p <- Set.toList (linkSet1 `Set.union` linkSet2)
+                          , let in1 = Set.member p linkSet1
+                                in2 = Set.member p linkSet2
+                          , in1 /= in2
+                          , hasUnder (if in1 then keys2 else keys1) p ]
+        isLinkClash n = any (\p -> n == p || B8.isPrefixOf (p <> B8.singleton '/') n) linkClashes
+        withoutClashes = filter (not . isLinkClash . filename)
 
     -- 阶段 5：计算最终动作（diff + 形式冲突消解 + 额外内容校验）。
     -- 只处理两端扫描出的普通文件；ignore 文件已在阶段 2、软链接已在阶段 3 处理。
     putStrLn "\n[5/6] Computing sync actions ..."
+    unless (null linkClashes) $ do
+        putStrLn $ "\nType conflicts (deep symlink on one end only) ("
+                    ++ show (length linkClashes) ++ "):"
+        forM_ linkClashes $ \p -> putStrLn $ "  - " ++ nameToPath p
     -- 计算 + 消解形式冲突（同 size 同整数秒 mtime 的一对直接判作已同步）
-    let (stats1, pairs1, stats2, pairs2) = sync (last1, last2) (cur1, cur2)
+    let (stats1, pairs1, stats2, pairs2) =
+            sync (withoutClashes last1, withoutClashes last2)
+                 (withoutClashes cur1, withoutClashes cur2)
         (_, pairs1', pairs2') = resolveConflicts pairs1 pairs2
 
     -- 初步统计：两端各自相对自己基线的状态变化（冲突消解 / 内容校验之前），
@@ -347,24 +367,28 @@ syncFilePhases opts profile mTag mHost1 path1 mHost2 path2 = do
 
                 -- 阶段 6：列出最终动作、确认、执行（真正的传输与记录）
                 putStrLn "\n[6/6] Sync and record files ..."
-                showSummary (length renames1 + length renames2) pairs1''' pairs2'''
-                showRenamePlans renames1 renames2
+                let mvs = [ (nameToPath (rpOld p), nameToPath (rpNew p))
+                          | p <- renames1 ++ renames2 ]
+                showSummary mvs pairs1''' pairs2'''
 
-                -- 只剩冲突时没有任何要执行的东西（'execute' 对冲突本就是空操作）
-                -- → 不用确认，直接跑到底退出（用户 2026-09-23 定）。
-                yes <- if hasApplicableAction pairs1''' pairs2'''
-                          || not (null renames1) || not (null renames2)
-                           then askYesNo opts "\nProceed? [y/N] "
-                           else return True
-                if not yes
-                    then putStrLn "Aborted."
+                if optDryRun opts
+                    then putStrLn "\nDry run: stopping before execution."
                     else do
-                        -- 文件阶段不设闸门（它就是最后一步）：执行失败会在上面自己报出来。
-                        _ <- execute SKFile mTag side1 side2 pairs1''' renames1
-                                     (Set.fromList links1) (Set.fromList links2)
-                        _ <- execute SKFile mTag side2 side1 pairs2''' renames2
-                                     (Set.fromList links2) (Set.fromList links1)
-                        return ()
+                        -- 只剩冲突时没有任何要执行的东西（'execute' 对冲突本就是空操作）
+                        -- → 不用确认，直接跑到底退出（用户 2026-09-23 定）。
+                        yes <- if hasApplicableAction pairs1''' pairs2'''
+                                  || not (null renames1) || not (null renames2)
+                                   then askReview mvs pairs1''' pairs2'''
+                                   else return True
+                        if not yes
+                            then putStrLn "Aborted."
+                            else do
+                                -- 文件阶段不设闸门（它就是最后一步）：执行失败会在上面自己报出来。
+                                _ <- execute SKFile mTag side1 side2 pairs1''' renames1
+                                             (Set.fromList links1) (Set.fromList links2)
+                                _ <- execute SKFile mTag side2 side1 pairs2''' renames2
+                                             (Set.fromList links2) (Set.fromList links1)
+                                return ()
 
 
 -- ============================================================================
@@ -571,15 +595,6 @@ detectRenames self other roots linkSet pairs
                           (RenamePlan n an (mode afs) (posixSecs (mtime afs)) : acc)
                 _ -> go rest addMap acc
 
--- | 确认之前把 rename 计划列出来：用户看到的“最终动作”里必须包含它。
-showRenamePlans :: [RenamePlan] -> [RenamePlan] -> IO ()
-showRenamePlans ps1 ps2 =
-    let ps = ps1 ++ ps2
-    in unless (null ps) $ do
-        putStrLn $ "\nMV (" ++ show (length ps) ++ "):"
-        forM_ ps $ \p -> putStrLn $ "  MV " ++ nameToPath (rpOld p)
-                                     ++ " -> " ++ nameToPath (rpNew p)
-
 -- | 在本端执行一次改名，成功后把两端基线都记上：旧名删除、新名新增。
 renameEnd :: SyncKind -> Side -> Side -> Maybe String -> RenamePlan -> IO Bool
 renameEnd kind self other mTag p = do
@@ -651,51 +666,20 @@ setMtimeOnlySide (Rmt hh) relPath t = do
         Left err -> putStrLn $ "  WARNING: settime failed for " ++ relPath ++ ": " ++ err
         Right _  -> return ()
 
--- | 读一个按键作为确认（不回显），并把**已经可读**的该行剩余输入丢掉。
---
---   为什么要清行：同步流程里会问不止一次（链接阶段、文件阶段），而 getChar 只取走
---   一个字节，剩下的回车会被下一个提示当成"取消"。
---
---   但清行绝对不能阻塞：终端可能把按键即时送达（没有跟回车），此时阻塞等回车
---   会让人以为"要按两次 y"。所以只看 hReady —— 有就丢，没有就立刻返回。
+-- | 链接阶段的确认：读整行（回车确认），只有 y 才执行。
 --   EOF 视为 No（管道输入不足时不会抛异常挂掉）。
-askYesNo :: Opts -> String -> IO Bool
-askYesNo opts prompt = do
-    let auto = optAutoConfirm opts
-    if auto
-        then do
-            putStrLn (prompt ++ "y  (--no-confirm)")
-            return True
-        else ask
+askYesNo :: String -> IO Bool
+askYesNo prompt = do
+    putStr prompt
+    hFlush stdout
+    eof <- isEOF
+    if eof
+        then return False
+        else do
+            line <- getLine
+            return (trim line == "y")
   where
-    ask = do
-        putStr prompt
-        hFlush stdout
-        hSetBuffering stdin NoBuffering
-        hSetEcho stdin False
-        answer <- getChar `catch` eofAsNo
-        hSetEcho stdin True
-        putStrLn [answer]
-        drainAvailable
-        return (toLower answer == 'y')
-
-    eofAsNo :: IOException -> IO Char
-    eofAsNo _ = return 'n'
-
-    drainAvailable = do
-        -- hReady 在 handle 已 EOF 时是抛异常而不是返回 False；EOF 就当"没有可丢的"。
-        ready <- hReady stdin `catch` eofAsFalse
-        if not ready
-            then return ()
-            else do
-                c <- getChar `catch` eofAsNewline
-                if c == '\n' then return () else drainAvailable
-
-    eofAsFalse :: IOException -> IO Bool
-    eofAsFalse _ = return False
-
-    eofAsNewline :: IOException -> IO Char
-    eofAsNewline _ = return '\n'
+    trim = reverse . dropWhile isSpace . reverse . dropWhile isSpace
 
 -- ============================================================================
 -- 链接同步阶段
@@ -754,29 +738,30 @@ syncLinkPhase opts profile mTag mHost1 path1 mHost2 path2 = do
     if not hasWork
         then return True
         else do
-            showSummary 0 pairs1' pairs2'
-            -- 只剩冲突（要跳过的那些）时没有要执行的动作：不必确认，也不用起 helper，
-            -- 列完清单直接结束（用户 2026-09-23 定，与文件阶段口径一致）——但结构没谈成，
-            -- 返回 False，文件阶段不做。
-            if not (hasApplicableAction pairs1' pairs2')
-                then return False
-                else do
-                    yes <- askYesNo opts "\nApply symlink changes? [y/N] "
-                    if not yes
-                        then do
-                            putStrLn "Aborted (symlink phase)."
-                            return False
-                        else do
-                            applied <- withHelpers mHost1 path1 mHost2 path2 profile $ \side1 side2 -> do
-                                ok1 <- execute SKLink mTag side1 side2 pairs1' [] Set.empty Set.empty
-                                discardLocal side1 mTag pairs1'
-                                ok2 <- execute SKLink mTag side2 side1 pairs2' [] Set.empty Set.empty
-                                discardLocal side2 mTag pairs2'
-                                return (ok1 && ok2)
-                            unless applied $
-                                putStrLn "  WARNING: symlink changes not fully applied."
-                            -- 真正一致 = 该做的都落地了 **且** 没留下未消解冲突
-                            return (applied && not (hasUnresolved pairs1' pairs2'))
+            showSummary [] pairs1' pairs2'
+            if optDryRun opts
+                then do
+                    putStrLn "\nDry run: stopping after symlink plan."
+                    return False
+                else if not (hasApplicableAction pairs1' pairs2')
+                    then return False
+                    else do
+                        yes <- askYesNo "\nApply symlink changes? [y/N] "
+                        if not yes
+                            then do
+                                putStrLn "Aborted (symlink phase)."
+                                return False
+                            else do
+                                applied <- withHelpers mHost1 path1 mHost2 path2 profile $ \side1 side2 -> do
+                                    ok1 <- execute SKLink mTag side1 side2 pairs1' [] Set.empty Set.empty
+                                    discardLocal side1 mTag pairs1'
+                                    ok2 <- execute SKLink mTag side2 side1 pairs2' [] Set.empty Set.empty
+                                    discardLocal side2 mTag pairs2'
+                                    return (ok1 && ok2)
+                                unless applied $
+                                    putStrLn "  WARNING: symlink changes not fully applied."
+                                -- 真正一致 = 该做的都落地了 **且** 没留下未消解冲突
+                                return (applied && not (hasUnresolved pairs1' pairs2'))
 
 
 -- | 链接阶段刚在某端建/改了一个链接：把该端这个链接**子树**下的文件基线条目作废。
@@ -956,7 +941,7 @@ readSideK kind mTag mHost path =
             return ("local", (l, c), rmdirs, tombs, links, rootLinks)
         Just host -> do
             hh <- spawnHelper host path (fromMaybe "" mTag)
-            (l, _, tombs, _, _)         <- getHelperStates hh "last"  (kindState kind)
+            (l, _, tombs, _, _)             <- getHelperStates hh "last"  (kindState kind)
             (c, rmdirs, _, links, rootLinks) <- getHelperStates hh "state" (kindState kind)
             destroyHelper hh
             return ("ssh " ++ host, (l, c), rmdirs, tombs, links, rootLinks)
@@ -1068,7 +1053,9 @@ execute kind mTag self other pairs renames selfLinks otherLinks = do
             appendEnd kind other mTag RecDelete relPath False
     okRenames <- if null renames
         then return True
-        else and <$> forM renames (renameEnd kind self other mTag)
+        else do
+            putStrLn $ "\nMV (" ++ show (length renames) ++ "):"
+            and <$> forM renames (renameEnd kind self other mTag)
     okReceives <- if null receives
         then return True
         else do

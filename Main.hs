@@ -76,12 +76,12 @@ runMain = do
     (args, jailSpecs, unjailSpecs) <- case splitRepoModes args0 of
         Left e  -> die e
         Right r -> return r
-    -- --no-confirm：所有确认自动答 y（脚本 / 无终端时用）
-    let (syncArgs, noConfirm) = splitNoConfirm args
+    -- --dryrun：只跑到确认前，打印完整动作清单后退出
+    let (syncArgs, dryRun) = splitFlag "--dryrun" args
         -- 命令行开关集中成一个 record，显式往下传（不再用全局 IORef）
         opts = Opts { optJail = jailSpecs
                     , optUnjail = unjailSpecs
-                    , optAutoConfirm = noConfirm }
+                    , optDryRun = dryRun }
     -- 每个子命令**先按参数个数**校验：数量不对就直接给出该子命令的正确用法，
     -- 多余参数也算错误（不静默忽略）。只有数量正确时才谈得上"实质性的误用"。
     case syncArgs of
@@ -171,10 +171,9 @@ splitRepoModes = go [] [] []
     go pos js us ("--unjail" : x : rest) = go (x : pos) js (x : us) rest
     go pos js us (a : rest) = go (a : pos) js us rest
 
--- | 抽掉无值的 @--no-confirm@（可以出现在任意位置）
-splitNoConfirm :: [String] -> ([String], Bool)
-splitNoConfirm xs =
-    (filter (/= "--no-confirm") xs, "--no-confirm" `elem` xs)
+-- | 抽掉一个无值开关，返回剩余参数与是否出现过
+splitFlag :: String -> [String] -> ([String], Bool)
+splitFlag flag xs = (filter (/= flag) xs, flag `elem` xs)
 
 -- ============================================================================
 -- Helper 模式
