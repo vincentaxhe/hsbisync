@@ -1,5 +1,5 @@
 name:                hsbisync
-version:             0.6.1
+version:             0.7.0
 github:              "vincentaxhe/hsbisync"
 license:             MIT
 author:              "Vincent"
@@ -13,11 +13,9 @@ dependencies:
 - base >= 4.7 && < 5
 - bytestring
 - containers
-- cryptonite
 - directory
 - filepath
 - gitignore-ospath
-- memory
 - process
 - text
 - time
@@ -30,6 +28,18 @@ executables:
   hsbisync:
     main:                Main.hs
     source-dirs:         .
+    c-sources:
+    - cbits/blake3.c
+    - cbits/blake3_dispatch.c
+    - cbits/blake3_portable.c
+    - cbits/blake3_avx2.c
+    - cbits/blake3_sse2.c
+    - cbits/blake3_sse41.c
+    - cbits/blake3_wrap.c
+    include-dirs:
+    - cbits
+    # AVX2/SSE4.1 由 cbits 里的 #pragma GCC target 控制，不需要全局 -mavx2
+    cc-options: -O3 -DBLAKE3_NO_AVX512
     ghc-options:
     - -Wall
     - -O2

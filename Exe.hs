@@ -336,7 +336,7 @@ syncFilePhases opts profile mTag mHost1 path1 mHost2 path2 = do
 
                 -- 重命名检测：放在内容校验之后 —— 上一步已经消掉了“内容其实相同”
                 -- 的假传输；这里再对“本端要删的旧名 vs 要收的新名”做同样的
-                -- SHA-512 比较，命中就只改名、不搬字节。无状态，不碰基线。
+                -- BLAKE3 比较，命中就只改名、不搬字节。无状态，不碰基线。
                 (renames1, pairs1''') <- detectRenames side1 side2 pairs1''
                 (renames2, pairs2''') <- detectRenames side2 side1 pairs2''
 
@@ -367,7 +367,7 @@ syncFilePhases opts profile mTag mHost1 path1 mHost2 path2 = do
 
 
 -- | 文件比较阶段的钩子：把"有冲突的"和"要传输的"文件里**两端 size 相同**的拿出来，
---   安静地逐个校对两端内容（SHA512），然后把**确实一致**的按来时路分类列出：
+--   安静地逐个校对两端内容（BLAKE3），然后把**确实一致**的按来时路分类列出：
 --
 --     Extra content check ...
 --     Not real conflict:      <- 本来报冲突，实际内容一致（属性已静默对齐、只记 added）
@@ -489,7 +489,7 @@ data RenamePlan = RenamePlan
 --
 --   为什么放在内容校验之后：校验已经把“两端 size 相同但内容其实一致”的
 --   假冲突/假传输消掉了；剩下的 Receive 才是真正要搬的字节。这里再对
---   “要删的旧名 vs 要收的新名”做同样的 SHA-512 比较，命中就只改名。
+--   “要删的旧名 vs 要收的新名”做同样的 BLAKE3 比较，命中就只改名。
 --   哈希只算在 size 有交集的候选上（size 不同必然不同内容）。
 --   无状态：不读也不写任何基线字段，每轮现算；不涉及 inode。
 detectRenames
@@ -589,7 +589,7 @@ renameSide (Rmt hh) from to md mt = do
                                   , ("mtime", Msg.int mt) ])
     return (either Left (const (Right ())) r)
 
--- | 批量取某一端一批文件的内容 SHA512。
+-- | 批量取某一端一批文件的内容 BLAKE3。
 --
 --   本地逐个读（没有往返）；远端一次 @hashmany@ 请求 —— 把 N 次往返压成 1 次。
 --   读不到的路径不在结果里，调用方按“拿不到哈希”处理。
@@ -802,7 +802,7 @@ withSide (Just host) path profile k =
 ignoreRel :: FilePath
 ignoreRel = ".bisync" </> "ignore"
 
--- | 读取本地 ignore 文件元信息 @(mtime, mode, sha512)@，不存在返回 Nothing
+-- | 读取本地 ignore 文件元信息 @(mtime, mode, blake3)@，不存在返回 Nothing
 localIgnoreMeta :: FilePath -> IO (Maybe (Integer, Int, String))
 localIgnoreMeta root = do
     let rel  = ignoreRel

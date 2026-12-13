@@ -153,25 +153,20 @@ SYNC PROCEDURE
      [4/6] Reading states ...
          Both ends are scanned in parallel (each filtered by the now-identical
          ignore rules) and compared with their own baseline. The scan is
-         depth-first over real directories. Symlinks are handled by relative
-         depth:
+         depth-first over real directories. A symlink is followed at most once:
 
-           * at depth 1 (a direct child of the sync root) a link is expanded -
-             a link to a directory is walked as a real directory, a link to a
-             file is recorded as an ordinary file. This is the "bring several
-             folders into one sync root by linking them" usage: the peer gets
-             real directories and real files, not a link to a local path.
+           * a link on a normal path is resolved once: a link to a directory is
+             walked as a directory, a link to a file is recorded as an ordinary
+             file (size/mtime taken from the target);
 
-           * deeper than depth 1 a link is never followed; it is replicated
-             as a link by step 3. Such entries do not really exist inside the
-             sync tree - they are artifacts of the first expansion.
+           * after that one hop, any further link is not followed and is not
+             recorded as a file - the link itself is synced by step 3;
 
-         The criterion is relative depth rather than "inside a link subtree",
-         because the latter would diverge between the two ends (on the source
-         the path sits under a link, on the peer it is already a plain
-         directory) and the entry would be recorded twice. Expanding only the
-         first level also avoids re-scanning and re-syncing the same target
-         once per link, and avoids writes escaping outside the sync root.
+           * a link pointing to another link, or a dangling link, is not
+             followed either.
+
+         This keeps the scan from expanding arbitrarily deep structures and
+         from looping on links that point at each other.
 
          Empty directories are removed along the way with rmdir (never a
          recursive delete), each end cleaning up its own.
@@ -190,7 +185,7 @@ SYNC PROCEDURE
 
          When there is work, files that are about to be transferred or are in
          conflict, and whose size matches on both ends, get an extra content
-         check: the SHA-512 of each pair is compared. Equal ones are downgraded
+         check: the BLAKE3 of each pair is compared. Equal ones are downgraded
          to record-only, with the older end's mtime aligned to the newer one;
          different ones keep their original verdict.
 
@@ -201,7 +196,7 @@ SYNC PROCEDURE
          conflicts remain, the confirmation is skipped.
          Order: renames first, then transfers, deletions last.
          If a local file that is about to be deleted and a file that is about
-         to be received have the same size and the SHA-512 check above says
+         to be received have the same size and the BLAKE3 check above says
          their contents match, the local file is simply renamed to the new
          name; no content is transferred. On a remote end the same happens
          through the helper's move command.

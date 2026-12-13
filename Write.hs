@@ -2,6 +2,13 @@ module Write where
 
 import Fail (fatal)
 import Control.Exception (IOException, bracket, catch, mask, onException, try)
+import Control.Monad (when)
+import Data.Bits (shiftR, (.&.))
+import Data.Word (Word8)
+import Foreign.C.Types (CSize(..))
+import Foreign.Marshal.Alloc (allocaBytes)
+import Foreign.Ptr (Ptr, castPtr, nullPtr)
+import System.IO.Unsafe (unsafePerformIO)
 import System.Directory
     ( createDirectory, createDirectoryIfMissing, doesDirectoryExist, doesFileExist
     , removeFile, renameFile
@@ -18,8 +25,6 @@ import System.Posix.Files
     , setSymbolicLinkTimesHiRes
     )
 
-import Crypto.Hash
-    ( hash, hashInit, hashUpdate, hashFinalize, Context, SHA512(..), Digest )
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as B8
 import qualified Data.ByteString.Lazy as BL
@@ -67,31 +72,64 @@ data HelperHandle = HelperHandle
 -- 底层 I/O：流式（内存 O(1)）
 --
 --   文件内容**从不整块进内存**：发送端边读边发、接收端边收边写盘，两边各自
---   用增量 SHA512 推进。峰值内存 = 一块 buffer，与文件大小无关。
+--   用增量 BLAKE3 推进。峰值内存 = 一块 buffer，与文件大小无关。
 -- ============================================================================
 
 -- | 每块大小。64 KiB 与管道/ssh 的内部缓冲区同量级：再小就只剩 syscall 开销。
 streamChunkSize :: Int
 streamChunkSize = 64 * 1024
 
--- | 增量哈希的一步。
+-- ============================================================================
+-- BLAKE3（官方 C 实现，静态链接进二进制）
 --
---   **必须强制求值**：cryptonite 的 'hashUpdate' 是惰性的，不 @seq@ 的话整条
---   更新链会把每一块的 ByteString 都扣在内存里（实测 2 GB 文件：惰性链常驻
---   1.17 GB，每块 seq 后只有 86 KB）。
-hashStep :: Context SHA512 -> BS.ByteString -> Context SHA512
-hashStep ctx bs = let ctx' = hashUpdate ctx bs in ctx' `seq` ctx'
+--   cbits/ 里是 BLAKE3 官方的 C 源码与 SIMD 实现（见 cbits/LICENSE）；
+--   这里只调四个包装函数，运行时按 CPU 能力选 AVX2/SSE/portable。
+-- ============================================================================
 
--- | 空的 SHA512 上下文
-hashInit512 :: Context SHA512
-hashInit512 = hashInit
+foreign import ccall unsafe "hss_blake3_new"
+    c_blake3New :: IO (Ptr ())
 
--- | 收尾成 hex 字符串
-hashFinish :: Context SHA512 -> String
-hashFinish = show . (hashFinalize :: Context SHA512 -> Digest SHA512)
+foreign import ccall unsafe "hss_blake3_update"
+    c_blake3Update :: Ptr () -> Ptr Word8 -> CSize -> IO ()
+
+foreign import ccall unsafe "hss_blake3_finalize"
+    c_blake3Finalize :: Ptr () -> Ptr Word8 -> CSize -> IO ()
+
+foreign import ccall unsafe "hss_blake3_free"
+    c_blake3Free :: Ptr () -> IO ()
+
+-- | 新建一个增量哈希上下文（C 侧 malloc）。
+hashInit :: IO (Ptr ())
+hashInit = do
+    p <- c_blake3New
+    when (p == nullPtr) $ ioError (userError "blake3: out of memory")
+    return p
+
+-- | 再喂一块数据。
+hashStep :: Ptr () -> BS.ByteString -> IO ()
+hashStep ctx bs =
+    BS.useAsCStringLen bs $ \(p, n) ->
+        c_blake3Update ctx (castPtr p) (fromIntegral n)
+
+-- | 收尾成 hex 字符串（BLAKE3-256，64 个 hex 字符）。
+hashFinish :: Ptr () -> IO String
+hashFinish ctx = allocaBytes digestLen $ \out -> do
+    c_blake3Finalize ctx out (fromIntegral digestLen)
+    bs <- BS.packCStringLen (castPtr out, digestLen)
+    return (hexOf bs)
+  where
+    digestLen = 32
+
+hexOf :: BS.ByteString -> String
+hexOf = concatMap byteHex . BS.unpack
+  where
+    byteHex w = [hexDigit (w `shiftR` 4), hexDigit (w .&. 0x0f)]
+    hexDigit n
+        | n < 10    = toEnum (fromEnum '0' + fromIntegral n)
+        | otherwise = toEnum (fromEnum 'a' + fromIntegral n - 10)
 
 -- | 泵数据：从 @src@ 读最多 @limit@ 字节（'Nothing' = 读到 EOF），写入 @mdst@（若给定），
---   同时（可选）推进 SHA512。返回 @(哈希, 实读字节数)@。
+--   同时（可选）推进 BLAKE3。返回 @(哈希, 实读字节数)@。
 --
 --   **读写异常不抛出**，而是返回已经处理完的字节数：调用方靠这个数字补齐载荷，
 --   保证帧（"size 字节裸数据"）始终对齐，后面的命令不会错位。
@@ -101,10 +139,14 @@ pump
     -> Bool            -- ^ 是否计算哈希（纯转发时不需要）
     -> Maybe Integer   -- ^ 上限（'Nothing' = 读到 EOF）
     -> IO (String, Integer)
-pump src mdst hashing mlimit = go hashInit512 0
+pump src mdst hashing mlimit = do
+    ctx <- if hashing then hashInit else return nullPtr
+    res <- go ctx 0
+    when hashing (c_blake3Free ctx)
+    return res
   where
     go ctx n = case mlimit of
-        Just lim | n >= lim -> return (finish ctx, n)
+        Just lim | n >= lim -> finish ctx n
         _ -> do
             let want = case mlimit of
                     Just lim -> fromIntegral (min (toInteger streamChunkSize) (lim - n))
@@ -113,9 +155,9 @@ pump src mdst hashing mlimit = go hashInit512 0
             case r of
                 Left e -> do
                     ignoreIOError e
-                    return (finish ctx, n)
+                    finish ctx n
                 Right chunk
-                    | BS.null chunk -> return (finish ctx, n)
+                    | BS.null chunk -> finish ctx n
                     | otherwise -> do
                         w <- case mdst of
                             Nothing -> return (Right ())
@@ -123,16 +165,13 @@ pump src mdst hashing mlimit = go hashInit512 0
                         case w of
                             Left e -> do
                                 ignoreIOError e
-                                return (finish ctx, n)
+                                finish ctx n
                             Right () -> do
-                                -- **必须在这里强制求值**：'go' 的参数是惰性的，
-                                -- 直接 @go (if hashing then hashStep ctx chunk else ctx)@
-                                -- 会堆起一串 thunk，每个都捕获着这一块的 chunk；
-                                -- 而不算哈希时 ctx 永远不被求值 → 整份文件都留在内存里
-                                -- （实测 256 MB 文件 = 264 MB 驻留）。
-                                let ctx' = if hashing then hashStep ctx chunk else ctx
-                                ctx' `seq` go ctx' (n + fromIntegral (BS.length chunk))
-    finish ctx = if hashing then hashFinish ctx else ""
+                                when hashing (hashStep ctx chunk)
+                                go ctx (n + fromIntegral (BS.length chunk))
+    finish ctx n = do
+        h <- if hashing then hashFinish ctx else return ""
+        return (h, n)
     ignoreIOError :: IOException -> IO ()
     ignoreIOError _ = return ()
 
@@ -140,7 +179,7 @@ pump src mdst hashing mlimit = go hashInit512 0
 copyExactly :: Handle -> Handle -> Integer -> IO Integer
 copyExactly src dst n = snd <$> pump src (Just dst) False (Just n)
 
--- | 精确搬运 @n@ 字节，同时算 SHA512；返回 @(哈希, 实搬字节数)@
+-- | 精确搬运 @n@ 字节，同时算 BLAKE3；返回 @(哈希, 实搬字节数)@
 copyExactlyHash :: Handle -> Maybe Handle -> Integer -> IO (String, Integer)
 copyExactlyHash src mdst n = pump src mdst True (Just n)
 
@@ -227,13 +266,19 @@ writeRepoFile fp content = do
 -- 文件写入（统一入口：原子写入 + 属性 + 哈希）
 -- ============================================================================
 
--- | 计算内存中 ByteString 的 SHA512 哈希（hex 字符串），无需读磁盘
+-- | 计算内存中 ByteString 的 BLAKE3 哈希（hex 字符串），无需读磁盘
 --
 --   只用于**已经在内存里的短内容**（链接指向、ignore 文件）；文件一律走 'hashFile'。
 hashBytes :: BS.ByteString -> String
-hashBytes = show . (hash :: BS.ByteString -> Digest SHA512)
+hashBytes bs = unsafePerformIO $ do
+    ctx <- hashInit
+    hashStep ctx bs
+    r <- hashFinish ctx
+    c_blake3Free ctx
+    return r
+{-# NOINLINE hashBytes #-}
 
--- | 流式计算本地文件 SHA512（hex 字符串），内存 O(1)
+-- | 流式计算本地文件 BLAKE3 哈希（hex 字符串），内存 O(1)
 --
 --   旧实现是 @BS.readFile@ 后再算：1 GB 文件就是 1 GB 常驻。
 hashFile :: FilePath -> IO String
@@ -465,9 +510,9 @@ renameFileVerified srcPath dstPath mode_ mtime_ = do
 -- | 通过 helper 协议读取远端 ignore 文件元信息（用于跨端比较）
 --
 --   协议：GETIGNORE
---   文件存在：OK <mtime> <mode> <sha512hex>
+--   文件存在：OK <mtime> <mode> <blake3hex>
 --   文件不存在：OK -
---   返回 @(mtime, mode, sha512hex)@；文件不存在返回 @Nothing@
+--   返回 @(mtime, mode, blake3hex)@；文件不存在返回 @Nothing@
 getIgnoreRemote :: HelperHandle -> IO (Maybe (Integer, Int, String))
 getIgnoreRemote hh = do
     r <- call hh (Msg.cmd "getignore" [])
@@ -583,7 +628,7 @@ writeLinkVerified
     -> BS.ByteString  -- ^ 链接指向（UTF-8 字节）
     -> Int            -- ^ 目标权限 mode（链接不适用，忽略）
     -> Integer        -- ^ 链接自身 mtime（epoch 秒）
-    -> String         -- ^ 期望的 SHA512（指向字符串的哈希）
+    -> String         -- ^ 期望的 BLAKE3（指向字符串的哈希）
     -> IO (Either String ())
 writeLinkVerified root path targetBytes _mode mtime_ expectedHash = do
     rootExists <- doesDirectoryExist root

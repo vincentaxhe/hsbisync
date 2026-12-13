@@ -5,7 +5,7 @@ cabal-version: 1.12
 -- see: https://github.com/sol/hpack
 
 name:           hsbisync
-version:        0.6.1
+version:        0.7.0
 description:    A bidirectional file sync tool written in Haskell
 homepage:       https://github.com/vincentaxhe/hsbisync#readme
 bug-reports:    https://github.com/vincentaxhe/hsbisync/issues
@@ -39,16 +39,25 @@ executable hsbisync
   hs-source-dirs:
       ./
   ghc-options: -Wall -O2 -threaded -rtsopts
+  cc-options: -O3 -DBLAKE3_NO_AVX512
+  include-dirs:
+      cbits
+  c-sources:
+      cbits/blake3.c
+      cbits/blake3_dispatch.c
+      cbits/blake3_portable.c
+      cbits/blake3_avx2.c
+      cbits/blake3_sse2.c
+      cbits/blake3_sse41.c
+      cbits/blake3_wrap.c
   build-depends:
       async
     , base >=4.7 && <5
     , bytestring
     , containers
-    , cryptonite
     , directory
     , filepath
     , gitignore-ospath
-    , memory
     , process
     , text
     , time

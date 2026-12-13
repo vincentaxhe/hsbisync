@@ -1,10 +1,11 @@
+{-# LANGUAGE BangPatterns #-}
 module State where
 
 import Fail (fatal)
 import Control.Exception (catch, IOException, try)
 import Control.Monad (filterM, when)
 import Data.Bits ((.&.))
-import Data.List (isPrefixOf)
+import Data.List (isPrefixOf, foldl')
 import Data.Maybe (fromMaybe, isJust)
 import Data.Time (UTCTime)
 import Data.Time.Clock.POSIX (posixSecondsToUTCTime, utcTimeToPOSIXSeconds)
@@ -13,7 +14,7 @@ import System.Directory
     ( createDirectoryIfMissing, doesDirectoryExist, doesFileExist
     , listDirectory, removeDirectory, removeFile, renameFile
     )
-import System.FilePath (takeFileName, (</>), takeDirectory, dropTrailingPathSeparator)
+import System.FilePath (takeFileName, (</>), takeDirectory, dropTrailingPathSeparator, isAbsolute, normalise)
 import System.IO
     ( hPutStrLn, stderr, hFileSize, hSeek
     , withBinaryFile, IOMode(ReadMode), SeekMode(AbsoluteSeek)
@@ -21,7 +22,8 @@ import System.IO
 import System.OsPath (encodeFS)
 import System.Posix.Files
     ( FileStatus
-    , getFileStatus, getSymbolicLinkStatus, fileSize, fileMode, modificationTime
+    , getFileStatus, getSymbolicLinkStatus, readSymbolicLink
+    , fileSize, fileMode, modificationTime
     , deviceID, fileID, isDirectory, isSymbolicLink
     )
 import System.Posix.Types (DeviceID, FileID)
@@ -165,15 +167,17 @@ currentStateWith cleanup root = do
     ign <- readIgnore root
     mRootId <- dirIdent root
     let seed = maybe [] (:[]) mRootId
-    res <- scanRelFrom cleanup seed root root ign
-    -- 文件元信息已在扫描时顺带取到（'classifyEntry'），不再逐条重查
-    return (map toFS (srFiles res), srRmdir res)
-  where
-    toFS (relPath, fs) =
-        FileState (fromIntegral (fileSize fs))
-                  (posixSecondsToUTCTime (realToFrac (modificationTime fs)))
-                  (fromIntegral (fileMode fs) .&. 0o7777)
-                  (pathToName relPath)
+    res <- scanRelFrom cleanup False seed root root "" BS.empty ign
+    -- 文件条目在扫描时就构造好了（'fileStateOf'），这里不再逐条重查 / 转换
+    return (srFiles res, srRmdir res)
+
+-- | 把 stat 结果就地变成 'FileState'（扫描时调用，避免把 FileStatus 留在列表里）
+fileStateOf :: BS.ByteString -> FileStatus -> FileState
+fileStateOf nameBS fs =
+    FileState (fromIntegral (fileSize fs))
+              (posixSecondsToUTCTime (realToFrac (modificationTime fs)))
+              (fromIntegral (fileMode fs) .&. 0o7777)
+              nameBS
 
 -- ============================================================================
 -- 扫描：文件阶段
@@ -198,22 +202,45 @@ data EntryKind
     | FileEntry   -- ^ 文件（含指向文件的链接）：记为条目（size/mtime 取自跟随后的目标）
     deriving (Eq, Show)
 
--- | 分类一个条目。
+-- | 分类一个条目。返回 @(类型, 跟随后的 stat, 是否来自链接穿透)@。
 --
---   第二个返回值是**跟随后的 stat**（@Nothing@ 表示不是文件）：
---   内核刚才算过，直接带走；否则每条文件都要在 'currentStateWith' 里重查一次。
-classifyEntry :: FilePath -> IO (EntryKind, Maybe FileStatus)
-classifyEntry path = do
+--   **链接只穿透一层**（仓库下的链接是真実文件，它指向的东西不属于仓库）：
+--   * @inLink = False@（普通路径）遇到链接 → 读一次指向：
+--       指向文件 → 'FileEntry'；指向目录 → 'DirEntry'（标记 linked）；
+--       悬空 / 指向另一个链接 → 'SkipEntry'（不再跟）。
+--   * @inLink = True@（已经穿透一次、递归进了链接指向的目录）→ 再遇到链接
+--       一律 'SkipEntry'：不展开、不跟随。链接本身由链接阶段同步。
+--   这样同时也消除了“链接指向祖先目录”的循环风险。
+--
+--   第二个返回值是**目标自己的 lstat**（@Nothing@ 表示不是文件），
+--   随扫描一并拿走，不需要在 'currentStateWith' 里重查。
+classifyEntry :: Bool -> FilePath -> IO (EntryKind, Maybe FileStatus, Bool)
+classifyEntry inLink path = do
     lst <- (try (getSymbolicLinkStatus path) :: IO (Either IOException FileStatus))
     case lst of
-        Left _ -> return (SkipEntry, Nothing)
-        Right _ -> do
-            -- stat 跟随软链接：这是“路径透明”的实现处
-            tgt <- (try (getFileStatus path) :: IO (Either IOException FileStatus))
-            return $ case tgt of
-                Left _   -> (SkipEntry, Nothing)   -- 悬空链接：链接阶段管
-                Right tg | isDirectory tg -> (DirEntry, Nothing)
-                         | otherwise      -> (FileEntry, Just tg)
+        Left _ -> return (SkipEntry, Nothing, False)
+        Right st
+            | isSymbolicLink st ->
+                if inLink
+                    then return (SkipEntry, Nothing, False)   -- 穿透后不再跟
+                    else followOne path
+            | isDirectory st -> return (DirEntry, Nothing, False)
+            | otherwise      -> return (FileEntry, Just st, False)
+  where
+    followOne p = do
+        raw <- (try (readSymbolicLink p) :: IO (Either IOException FilePath))
+        case raw of
+            Left _ -> return (SkipEntry, Nothing, False)
+            Right t -> do
+                let target = if isAbsolute t then t
+                             else normalise (takeDirectory p </> t)
+                tst <- (try (getSymbolicLinkStatus target) :: IO (Either IOException FileStatus))
+                return $ case tst of
+                    Left _   -> (SkipEntry, Nothing, False)   -- 悬空
+                    Right ts
+                        | isSymbolicLink ts -> (SkipEntry, Nothing, False)  -- 只穿透一层
+                        | isDirectory ts    -> (DirEntry, Nothing, True)
+                        | otherwise         -> (FileEntry, Just ts, True)
 
 -- | 一次目录递归扫描的产物
 --
@@ -224,7 +251,7 @@ classifyEntry path = do
 --   @srRmdir@ 里出现 @False@ 意味着"预期必然成功"没有成立 —— 那是一个信号，
 --   原样上报给主控端告警，不在这里抹掉。
 data ScanResult = ScanResult
-    { srFiles   :: [(FilePath, FileStatus)]  -- ^ 本目录及其子树里的文件（相对 root）+ 已取到的 stat
+    { srFiles   :: [FileState]            -- ^ 本目录及其子树里的文件（相对 root 的名字）+ 属性
     , srRmdir   :: [(FilePath, Bool)]     -- ^ 发起过的 rmdir：相对路径 + 是否真的删掉（深 → 浅）
     , srRemoved :: Bool                   -- ^ 本目录**自身**是否刚被删掉
     }
@@ -262,56 +289,50 @@ dirIdent path = do
 --   "空"的判据是扫描时看到的全部条目 —— 除了被跟踪的文件，被 ignore 的条目和
 --   悬空链接也都算占位（'staying'），所以不会误删。
 --
---   清理**不特判软链接的子树**：文件阶段本就穿透中间链接（读、写、删都是），
---   清理走同一条路径才一致。
+--   清理不特判软链接的子树（读、写、删都走同一条路径）。
 --
---   但**最后一段是链接时不尝试 rmdir**：那一条目录项是**链接阶段的对象**，
---   清理本来就不该去删它（内核也会用 ENOTDIR 拒绝）。
+--   @inLink@ = 当前目录是否已经位于“穿透一次的链接”之下：
+--   此时再遇到链接不再展开（见 'classifyEntry'）。
 scanRelFrom
     :: Bool                      -- ^ 是否顺带清理空目录（False = 纯只读扫描）
+    -> Bool                      -- ^ 当前目录是否在“已穿透的链接”下
     -> [(DeviceID, FileID)]       -- ^ 当前路径上各级目录（解析后）的身份，用于环检测
-    -> FilePath -> FilePath -> Ignore -> IO ScanResult
-scanRelFrom cleanup visited root dir ignoreRules = do
+    -> FilePath                   -- ^ 同步根
+    -> FilePath                   -- ^ 当前目录的绝对路径
+    -> FilePath                   -- ^ 当前目录的相对路径（String，给 ignore 用）
+    -> BS.ByteString              -- ^ 当前目录的相对路径（ByteString，给 FileState 用）
+    -> Ignore -> IO ScanResult
+scanRelFrom cleanup inLink visited root dir relDirStr relDirBS ignoreRules = do
     entries <- listDirectory dir
     let atRoot  = dir == root
         visible = [ e | e <- entries
                       , not (atRoot && takeFileName e == ".bisync") ]
 
-    let fullPaths  = [dir </> e | e <- visible]
-    kinds <- mapM classifyEntry fullPaths
-    let kinds' = map fst kinds
+    -- 相对路径在这里一次拼好：String 给 ignore，ByteString 给 FileState。
+    -- 不再对每个文件做 makeRelative（前缀比较）或整条路径的 pathToName。
+    let fullPaths = [dir </> e | e <- visible]
+        relStrs   = [ if null relDirStr then e else relDirStr </> e | e <- visible ]
+        relBSs    = [ if BS.null relDirBS then pathToName e
+                      else relDirBS <> B8.singleton '/' <> pathToName e
+                    | e <- visible ]
+    kinds <- mapM (classifyEntry inLink) fullPaths
 
-    -- 将路径转为相对于 root 的形式，供 gitignore 匹配
-    let relPaths = map (makeRelative root) fullPaths
-    osPaths  <- mapM encodeFS relPaths
-    let isDirFlag k = case k of DirEntry -> True; _ -> False
-        ignored  = zipWith (ignores ignoreRules) osPaths (map isDirFlag kinds')
-        -- 留在盘上的条目：被 ignore 的条目、悬空链接（'SkipEntry'）。
-        -- 只要还剩一条，本目录就永远不空 —— 这也是"不误删"的根据。
-        staying  = [ fp | (fp, k, ign) <- zip3 fullPaths kinds' ignored
-                        , k == SkipEntry || ign ]
-        kept     = [ (fp, k) | (fp, k, ign) <- zip3 fullPaths kinds' ignored
-                             , k /= SkipEntry, not ign ]
-
-    let dirs  = [ d | (d, DirEntry) <- kept ]
-        -- 文件 → (相对路径, 跟随后的 stat)。'classifyEntry' 把 stat 的结果
-        -- 一并返回了，这里直接带走；不再在 'currentStateWith' 里逐条重查。
-        --
-        -- **必须用 ignored 过滤**：这里以前直接 zip3 relPaths/kinds' 取 FileEntry，
-        -- 把 ignore 判定漏掉了 —— 目录靠 'kept' 过滤，文件却全部漏过，于是
-        -- `.*` 这类规则对文件完全失效（实测：198 个隐藏文件被当普通文件同步）。
-        fileStats = [ (rel, fs)
-                    | (rel, k, (_, mfs), ign) <- zip4 relPaths kinds' kinds ignored
-                    , k == FileEntry
-                    , not ign
-                    , Just fs <- [mfs] ]
-        files = map fst fileStats
+    osPaths  <- mapM encodeFS relStrs
+    let isDirFlag (k, _, _) = case k of DirEntry -> True; _ -> False
+        ignored  = zipWith (ignores ignoreRules) osPaths (map isDirFlag kinds)
+        items    = zip (zip4 fullPaths relStrs relBSs kinds) ignored
+        -- 一次遍历 items，严格累加三个结果：避免 items 被多个惰性列表推导
+        -- 共享、整份保留；也避免文件条目以 thunk 形式堆到最后才求值。
+        (anyStaying, dirsRev, filesRev) = foldl' step (False, [], []) items
+        dirs      = reverse dirsRev       -- 递归子目录：完整路径 + 两条相对路径
+        fileStats = reverse filesRev      -- 直接就是 [FileState]
+        files     = fileStats
 
     subs <- mapM descend dirs
     let relFiles  = fileStats
         rmdirSub  = concatMap srRmdir subs
         -- 本目录现在空不空：没有留在盘上的条目、没有文件、且每个子目录都被删掉了
-        emptyNow  = null staying && null files && all srRemoved subs
+        emptyNow  = not anyStaying && null files && all srRemoved subs
         rel       = makeRelative root dir
 
     (removed, rmdirSelf) <-
@@ -334,15 +355,25 @@ scanRelFrom cleanup visited root dir ignoreRules = do
         , srRemoved = removed
         }
   where
-    -- 进入子目录：只加了环检测，其余不变
-    descend d = do
+    -- 一次遍历 items：累积“是否有留在盘上的条目”、递归目录、文件条目。
+    -- 严格累加（BangPatterns + foldl'），不留下 thunk 链。
+    step (!anyS, !ds, !fs) ((fp, relS, relB, (k, mfs, linked)), ign)
+        | ign || k == SkipEntry = (True, ds, fs)
+        | k == DirEntry         = (anyS, (fp, relS, relB, linked) : ds, fs)
+        | otherwise = case mfs of
+            Just stt -> (anyS, ds, fileStateOf relB stt : fs)
+            Nothing  -> (anyS, ds, fs)
+
+    -- 进入子目录：环检测；若这个目录是从链接穿透得来的，后续一律 inLink=True。
+    descend (d, relS, relB, linked) = do
         mIdent <- dirIdent d
         case mIdent of
             Just ident
                 | ident `elem` visited -> do
                     hPutStrLn stderr $ "WARNING: symlink loop skipped: " ++ d
                     return emptyScan
-                | otherwise -> scanRelFrom cleanup (ident : visited) root d ignoreRules
+                | otherwise -> scanRelFrom cleanup (inLink || linked) (ident : visited)
+                                              root d relS relB ignoreRules
             Nothing -> return emptyScan   -- 竞态：扫描期间消失
 
 -- | 获取单个文件的 FileState（跟随软链接：size/mtime 取自目标）
