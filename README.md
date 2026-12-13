@@ -199,6 +199,7 @@ SYNC PROCEDURE
          the confirmation; only after confirming are they really transferred and
          deleted, and the new baseline is written. If only unresolvable
          conflicts remain, the confirmation is skipped.
+         Order: renames first, then transfers, deletions last.
          If a local file that is about to be deleted and a file that is about
          to be received have the same size and the SHA-512 check above says
          their contents match, the local file is simply renamed to the new

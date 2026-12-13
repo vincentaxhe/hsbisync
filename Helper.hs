@@ -135,6 +135,7 @@ commandLoop root mTag = go
         "delete"    -> withPath $ cmdDelete root mTag kind
         "unlink"    -> withPath $ cmdUnlink root mTag kind
         "hash"      -> withPath $ cmdHash   root mTag kind
+        "hashmany"  -> cmdHashMany root kind req
         "send"      -> withPath $ cmdSend   root mTag kind
         "recv"      -> withPath $ cmdRecv   root mTag kind req
         "getstat"   -> withPath $ cmdGetStat root
@@ -261,6 +262,37 @@ cmdHash root _mTag kind path = case kind of
         case r of
             Left e -> replyErr ("hash: " ++ show (e :: IOException))
             Right h -> replyOk [("hash", Msg.str h)]
+
+-- | @{"cmd":"hashmany","kind":…,"paths":[…] }@ →
+--   @{"ok":true,"hashes":[{"路径":"…"},…]}@（保序）。
+--
+--   一次往返算一批哈希（内容校验 / 重命名检测用）。
+--   **逐个顺序读**；读不到的路径不出现在结果里，主控按“拿不到哈希”处理。
+cmdHashMany :: FilePath -> StateKind -> Msg.Value -> IO ()
+cmdHashMany root kind req =
+    case Msg.field "paths" req >>= Msg.asArr of
+        Nothing -> replyErr "hashmany: missing paths"
+        Just xs -> go paths []
+          where
+            paths = [ T.unpack (T.decodeUtf8With TEE.lenientDecode b)
+                    | x <- xs, Just b <- [Msg.asStr x] ]
+            go [] acc =
+                replyOk [ ("hashes", Msg.arr
+                    (reverse [ Msg.obj [(p, Msg.str h)] | (p, h) <- acc ])) ]
+            go (p : ps) acc = do
+                mh <- hashOne p
+                case mh of
+                    -- 读不到就中止整批：不能缺项返回，否则主控会把“未知”
+                    -- 当成“内容不同”，退化成删除 + 传输。
+                    Nothing -> replyErr ("hashmany: cannot hash " ++ p)
+                    Just h  -> go ps ((p, h) : acc)
+            hashOne p = case kind of
+                LinkKind -> do
+                    r <- try (linkContent root p) :: IO (Either IOException BS.ByteString)
+                    return $ fmap hashBytes (either (const Nothing) Just r)
+                FileKind -> do
+                    r <- try (hashFile (root </> p))
+                    return $ either (const Nothing) Just (r :: Either IOException String)
 
 -- ============================================================================
 -- SEND：{"ok":true,"size":N} + N 字节裸数据 + {"ok":true,"hash":…}

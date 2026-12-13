@@ -413,9 +413,16 @@ verifySameSizeCandidates idx1 idx2 side1 side2 pairs1 pairs2 = do
         else do
             -- 额外内容校验：两端 size 相同的逐个安静校对（一致的同时把属性对齐），
             -- 再把**确实一致**的按来时路分类列出——它们既不是真冲突、也不需要传输。
+            --
+            -- 哈希**批量取**：本地逐个读；远端一次 hashmany 请求（N 次往返 → 1 次）。
             putStrLn "\n  Extra content check ..."
             hFlush stdout
-            confirmed <- filterM (\(n, _) -> identicalAndAlign idx1 idx2 side1 side2 n) sized
+            let sizedPaths = map (nameToPath . fst) sized
+            hs1 <- hashSideContents side1 sizedPaths
+            hs2 <- hashSideContents side2 sizedPaths
+            ensureHashes "content check" sizedPaths hs1
+            ensureHashes "content check" sizedPaths hs2
+            confirmed <- filterM (\(n, _) -> identicalAndAlign idx1 idx2 side1 side2 hs1 hs2 n) sized
             let sameNames = map fst confirmed    -- 名字（ByteString），用于标记与集合
             showGroupFor (map nameToPath sameNames) [ (nameToPath n, k) | (n, k) <- confirmed ]
             if null sameNames
@@ -435,15 +442,17 @@ verifySameSizeCandidates idx1 idx2 side1 side2 pairs1 pairs2 = do
 
 -- | 核对一对文件：内容相同 → 把**较旧那端** mtime 对齐到较新那端并返回 True；
 --   内容不同 / 读不到 → 维持原样返回 False。两种都不打印（结果只在摘要里体现）。
+--
+--   哈希由调用方批量取好（'hashSideContents'），这里只查表，不再逐对发请求。
 identicalAndAlign :: Map.Map BS.ByteString FileState -> Map.Map BS.ByteString FileState
-                  -> Side -> Side -> BS.ByteString -> IO Bool
-identicalAndAlign idx1 idx2 side1 side2 name =
+                  -> Side -> Side
+                  -> Map.Map FilePath String -> Map.Map FilePath String
+                  -> BS.ByteString -> IO Bool
+identicalAndAlign idx1 idx2 side1 side2 hs1 hs2 name =
     case (Map.lookup name idx1, Map.lookup name idx2) of
         (Just fs1, Just fs2) -> do
             let p = nameToPath name
-            mh1 <- hashSideContent side1 p
-            mh2 <- hashSideContent side2 p
-            case (mh1, mh2) of
+            case (Map.lookup p hs1, Map.lookup p hs2) of
                 (Just h1, Just h2)
                     | h1 == h2 -> do
                         let t1    = posixSecs (mtime fs1)
@@ -498,7 +507,14 @@ detectRenames self other pairs
             else do
                 putStrLn "\n  Extra rename check ..."
                 hFlush stdout
-                plans <- concat <$> mapM (matchSize delBySize addBySize) common
+                -- 哈希批量取：本地逐个读，远端一次 hashmany（N 次往返 → 1 次）。
+                let ds' = [ (n, fs) | sz <- common, (n, fs) <- Map.findWithDefault [] sz delBySize ]
+                    as' = [ (n, fs) | sz <- common, (n, fs) <- Map.findWithDefault [] sz addBySize ]
+                dh <- hashSideContents self  (map (nameToPath . fst) ds')
+                ah <- hashSideContents other (map (nameToPath . fst) as')
+                ensureHashes "rename check" (map (nameToPath . fst) ds') dh
+                ensureHashes "rename check" (map (nameToPath . fst) as') ah
+                let plans = concat [ matchSize delBySize addBySize sz dh ah | sz <- common ]
                 if null plans
                     then return ([], pairs)
                     else do
@@ -513,20 +529,16 @@ detectRenames self other pairs
     dels = [ (filename fs, fs) | (Del fs _ _, Just Remove) <- pairs ]
     adds = [ (filename fs, fs) | (Added fs _ _, Just Receive) <- pairs ]
 
-    -- 同一 size 的候选：先算两端哈希，再按 (size, 哈希) 配对；
+    -- 同一 size 的候选：用批量取到的两端哈希按 (size, 哈希) 配对；
     -- 一个哈希值只消费一个接收条目（同内容多个新名时，其余走正常传输）。
-    matchSize delBySize addBySize sz = do
+    matchSize delBySize addBySize sz dh ah =
         let ds = Map.findWithDefault [] sz delBySize
             as = Map.findWithDefault [] sz addBySize
-        dhs <- mapM (\(n, fs) -> do
-                         mh <- hashSideContent self (nameToPath n)
-                         return (n, fs, mh)) ds
-        ahs <- mapM (\(n, fs) -> do
-                         mh <- hashSideContent other (nameToPath n)
-                         return (n, fs, mh)) as
-        let addMap = Map.fromListWith (++)
-                [ (h, [(n, fs)]) | (n, fs, Just h) <- ahs ]
-        return (go dhs addMap [])
+            addMap = Map.fromListWith (++)
+                [ (h, [(n, fs)]) | (n, fs) <- as
+                                 , Just h <- [Map.lookup (nameToPath n) ah] ]
+            delHashes = [ (n, fs, Map.lookup (nameToPath n) dh) | (n, fs) <- ds ]
+        in go delHashes addMap []
 
     go [] _ acc = acc
     go ((n, _fs, mh) : rest) addMap acc = case mh of
@@ -556,9 +568,9 @@ renameEnd kind self other mTag p = do
     putStrLn $ "  " ++ kindRenameVerb kind ++ " " ++ from ++ " -> " ++ to
     r <- renameSide self from to (rpMode p) (rpMtime p)
     case r of
-        Left e -> do
-            putStrLn $ "  " ++ e
-            return False
+        -- 改名失败也是一种“停在出错位置”：pairs 已剔除，继续下去
+        -- 这个文件既不会改名也不会传，不如直接中止。
+        Left e -> fatal ("rename " ++ from ++ " -> " ++ to ++ " failed: " ++ e)
         Right () -> do
             appendEnd kind self  mTag RecDelete (nameToPath (rpOld p))
             appendEnd kind other mTag RecDelete (nameToPath (rpOld p))
@@ -577,22 +589,37 @@ renameSide (Rmt hh) from to md mt = do
                                   , ("mtime", Msg.int mt) ])
     return (either Left (const (Right ())) r)
 
--- | 取某一端文件内容的 SHA512（本地流式哈希，远端用 hash 命令）；读不到返回 Nothing
+-- | 批量取某一端一批文件的内容 SHA512。
 --
---   本地旧实现是 @BS.readFile@ 后再算（大文件整块进内存），现在走 'hashFile' 分块。
-hashSideContent :: Side -> FilePath -> IO (Maybe String)
-hashSideContent (Lcl root) relPath =
-    fmap Just (hashFile (root </> relPath)) `catch` ioFail
-  where
-    ioFail :: IOException -> IO (Maybe String)
-    ioFail _ = return Nothing
+--   本地逐个读（没有往返）；远端一次 @hashmany@ 请求 —— 把 N 次往返压成 1 次。
+--   读不到的路径不在结果里，调用方按“拿不到哈希”处理。
+hashSideContents :: Side -> [FilePath] -> IO (Map.Map FilePath String)
+hashSideContents (Lcl root) paths =
+    Map.fromList <$> forM paths (\p -> do
+        r <- try (hashFile (root </> p)) :: IO (Either IOException String)
+        case r of
+            Left e  -> fatal ("cannot hash " ++ (root </> p) ++ ": " ++ show e)
+            Right h -> return (p, h))
 
-hashSideContent (Rmt hh) relPath = do
-    res <- call hh (Msg.cmd "hash" [ ("kind", kindName FileKind)
-                                   , ("path", Msg.str relPath) ])
-    return $ case res of
-        Right v -> Msg.fieldStr "hash" v
-        Left _  -> Nothing
+hashSideContents (Rmt hh) paths = do
+    res <- call hh (Msg.cmd "hashmany" [ ("kind",  kindName FileKind)
+                                        , ("paths", Msg.arr (map Msg.str paths)) ])
+    case res of
+        Left e  -> fatal ("remote hashmany failed: " ++ e)
+        Right v -> do
+            let m = Map.fromList (Msg.fieldStrPairs "hashes" v)
+            case [ p | p <- paths, Map.notMember p m ] of
+                []    -> return m
+                (p:_) -> fatal ("remote hashmany: no hash for " ++ p)
+
+-- | 哈希必须覆盖所有候选：缺一个就中止。
+--   哈希是自包含的（本地读 / 远端读），缺哈希说明状态已经变了，
+--   继续下去会把“内容未知”当“内容不同”，退化成删除 + 传输。
+ensureHashes :: String -> [FilePath] -> Map.Map FilePath String -> IO ()
+ensureHashes what paths m =
+    case [ p | p <- paths, Map.notMember p m ] of
+        []    -> return ()
+        (p:_) -> fatal (what ++ ": no hash for " ++ p)
 
 -- | 把某一端文件的 mtime 对齐到给定秒数（失败只告警：不影响后续传输/记录）
 setMtimeOnlySide :: Side -> FilePath -> Integer -> IO ()
@@ -975,11 +1002,14 @@ hasUnresolved pairs1 pairs2 = any unresolved (pairs1 ++ pairs2)
 -- | 执行一侧的所有操作（文件/链接阶段共用，动作按 kind 区分）。
 --
 --   顺序固定为：**先“纯纪录”的动作**（只写状态、不动文件内容），**再改名，
---   再删除，最后传输** —— 纯纪录是双方内容已经一致、只补状态的事，先落地它，
+--   再传输，最后删除** —— 纯纪录是双方内容已经一致、只补状态的事，先落地它，
 --   确认环节里出现过的东西就不会因为后面的动作而变卦。
---   改名放在删除与传输之前：它替代的正是“删旧 + 传新”这一对。
+--   改名放在传输与删除之前：它替代的正是“删旧 + 传新”这一对。
+--   删除排在最后（但**不跳过**）：传输先落地，删除最后执行；
+--   这样中断点落在删除之前时，旧文件还在盘上，还有补救机会。
 --
---   返回值 = **每个动作都真的落地了**（删除真删了、改名真改了、链接真建上了）。
+--   返回值 = **删除/链接动作真的落地了**；传输与改名失败会直接 'fatal'，
+--   停在出错位置，不会带着错误继续执行（也就不会走到后面的删除）。
 --   链接阶段用它当闸门的一部分：只要有一个动作没落地，两端链接结构就仍不一致
 --   → 文件阶段不做（见 'syncLinkPhase' / 'runSync' 阶段 3）。
 --   没落地的动作**不写记录**：记录等于断言“这件事发生了”，写了会让基线撒谎、
@@ -1011,20 +1041,6 @@ execute kind mTag self other pairs renames = do
     okRenames <- if null renames
         then return True
         else and <$> forM renames (renameEnd kind self other mTag)
-    okRemoves <- if null removes
-        then return True
-        else do
-            putStrLn $ "\nDeleting then record (" ++ show (length removes) ++ ")..."
-            and <$> forM removes (\(relPath, _, _) -> do
-                putStrLn $ "  " ++ kindDeleteVerb kind ++ " " ++ relPath
-                ok <- delEnd kind self relPath
-                if ok
-                    then do
-                        appendEnd kind self  mTag RecDelete relPath
-                        appendEnd kind other mTag RecDelete relPath
-                    -- 没删成 → **不写记录**：留原样，下一轮才会重新发现这个分歧
-                    else return ()
-                return ok)
     okReceives <- if null receives
         then return True
         else do
@@ -1032,7 +1048,24 @@ execute kind mTag self other pairs renames = do
             and <$> forM receives (\(relPath, srcMode, srcMtime) -> do
                 putStrLn $ "  " ++ kindVerb kind ++ " " ++ relPath
                 copyEndToEnd kind other self mTag relPath srcMode srcMtime)
-    return (okRenames && okRemoves && okReceives)
+    -- 删除放在传输之后（不跳过）：顺序只是把删除推迟到最后，
+    -- 让传输与改名先落地；传输失败时删除仍按计划执行。
+    okRemoves <-
+        if null removes
+            then return True
+            else do
+                putStrLn $ "\nDeleting then record (" ++ show (length removes) ++ ")..."
+                and <$> forM removes (\(relPath, _, _) -> do
+                    putStrLn $ "  " ++ kindDeleteVerb kind ++ " " ++ relPath
+                    ok <- delEnd kind self relPath
+                    if ok
+                        then do
+                            appendEnd kind self  mTag RecDelete relPath
+                            appendEnd kind other mTag RecDelete relPath
+                        -- 没删成 → **不写记录**：留原样，下一轮才会重新发现这个分歧
+                        else return ()
+                    return ok)
+    return (okRenames && okReceives && okRemoves)
 
 -- ============================================================================
 -- End 操作
@@ -1080,14 +1113,15 @@ appendEnd kind (Rmt hh) _mTag rec relPath = do
 
 -- | 跨端复制文件：传输 + 校验（rename 之前） + 记录。
 --   校验在目标端 rename 之前完成——不通过则目标文件完全不受影响。
---   返回值 = 是否真的落地（没落地就不写记录，见 'execute'）。
+--
+--   **传输错误一律致命**（哈希不符、连接中断、源被截断）：
+--   不再收集错误继续跑后面的文件 —— 停在出错的位置，删除也不会执行，
+--   旧文件留在盘上，重跑即可。
 copyEndToEnd :: SyncKind -> Side -> Side -> Maybe String -> FilePath -> Int -> Integer -> IO Bool
 copyEndToEnd kind src dst mTag relPath srcMode srcMtime = do
     result <- transferContent kind src dst relPath srcMode srcMtime
     case result of
-        Left err -> do
-            putStrLn $ "  " ++ err
-            return False
+        Left err -> fatal err
         Right () -> do
             putStrLn "    verified OK"
             appendEnd kind dst mTag RecAdd relPath

@@ -21,7 +21,7 @@ module Msg
     , encode, encodeLine, decode, decodeStrict
     , int, str, bytes, arr, obj, cmd, raw
     , intBuilder, strBuilder
-    , field, fieldInt, fieldStr, fieldBools, asInt, asStr, asArr, asBool
+    , field, fieldInt, fieldStr, fieldBools, fieldStrPairs, asInt, asStr, asArr, asBool
     ) where
 
 import Data.Bits ((.&.), shiftR)
@@ -121,6 +121,16 @@ fieldBools k v = case field k v of
     Just (JArr xs) -> [ (T.unpack (T.decodeUtf8With TEE.lenientDecode kb), ok)
                       | JObj [(kb, ov)] <- xs
                       , Just ok         <- [asBool ov] ]
+    _              -> []
+
+-- | 「路径 → 字符串」的**有序**列表字段：@[{"相对路径":"…"}, …]@
+--   （例如 @hashmany@ 响应的 @hashes@）。形状与 'fieldBools' 一致。
+fieldStrPairs :: String -> Value -> [(String, String)]
+fieldStrPairs k v = case field k v of
+    Just (JArr xs) -> [ (T.unpack (T.decodeUtf8With TEE.lenientDecode kb),
+                        T.unpack (T.decodeUtf8With TEE.lenientDecode sb))
+                      | JObj [(kb, ov)] <- xs
+                      , Just sb         <- [asStr ov] ]
     _              -> []
 
 asInt :: Value -> Maybe Integer
