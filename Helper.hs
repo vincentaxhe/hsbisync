@@ -30,7 +30,7 @@ import State
     )
 import Write
     ( writeLinkVerified, readLinkContent
-    , removeLinkSafe, removeFileSafe, writeRepoFile, setMtimeOnly
+    , removeLinkSafe, removeFileSafe, writeRepoFile, setMtimeOnly, renameFileVerified
     , hGetExactly, hashBytes, hashFile
     , copyExactlyHash, padZeros, openTargetTemp, commitReceived, removeQuietly
     )
@@ -130,6 +130,7 @@ commandLoop root mTag = go
         "unjail"    -> cmdUnjail    root
         "setstat"   -> cmdSetStat   root req
         "settime"   -> cmdSetTime   root req
+        "move"      -> cmdMove      root req
         "add"       -> withPath $ cmdAdd    root mTag kind
         "delete"    -> withPath $ cmdDelete root mTag kind
         "unlink"    -> withPath $ cmdUnlink root mTag kind
@@ -406,6 +407,22 @@ cmdSetTime root req =
     case (Msg.fieldStr "path" req, Msg.fieldInt "mtime" req) of
         (Just path, Just mt) -> setMtimeOnly (root </> path) mt >> replyOk []
         _ -> replyErr "settime: missing path/mtime"
+
+-- | @{"cmd":"move","from":…,"to":…,"mode":…,"mtime":…}@
+--
+--   本端已有文件改名（重命名检测的落地），**不传任何内容**。
+--   落地规则与写文件一致：穿透末端链接、目标必须不存在、目标目录按需建。
+cmdMove :: FilePath -> Msg.Value -> IO ()
+cmdMove root req =
+    case ( Msg.fieldStr "from" req, Msg.fieldStr "to" req
+         , Msg.fieldInt "mode" req, Msg.fieldInt "mtime" req ) of
+        (Just from, Just to, Just md, Just mt) -> do
+            r <- renameFileVerified (root </> from) (root </> to)
+                                     (fromIntegral md) mt
+            case r of
+                Left e   -> replyErr e
+                Right () -> replyOk []
+        _ -> replyErr "move: missing from/to/mode/mtime"
 
 -- ============================================================================
 -- GETIGNORE — 读取 .bisync/<profile>/ignore 元信息（供 ignore 预同步比较）

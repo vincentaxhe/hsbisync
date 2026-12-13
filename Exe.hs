@@ -45,7 +45,7 @@ import Write
     , hashBytes, hashFile, removeFileSafe, removeLinkSafe, getIgnoreRemote, setMtimeOnly
     , writeRepoFile
     , copyFileStream, copyExactly, copyExactlyHash, discardExactly, padZeros
-    , openTargetTemp, commitReceived, removeQuietly
+    , openTargetTemp, commitReceived, removeQuietly, renameFileVerified
     )
 import qualified Msg
 import Arg
@@ -334,21 +334,29 @@ syncFilePhases opts profile mTag mHost1 path1 mHost2 path2 = do
                 -- 一致的“只更新属性并记录”，不一致的维持原判（见 'verifySameSizeCandidates'）。
                 (pairs1'', pairs2'') <- verifySameSizeCandidates idx1 idx2 side1 side2 pairs1' pairs2'
 
+                -- 重命名检测：放在内容校验之后 —— 上一步已经消掉了“内容其实相同”
+                -- 的假传输；这里再对“本端要删的旧名 vs 要收的新名”做同样的
+                -- SHA-512 比较，命中就只改名、不搬字节。无状态，不碰基线。
+                (renames1, pairs1''') <- detectRenames side1 side2 pairs1''
+                (renames2, pairs2''') <- detectRenames side2 side1 pairs2''
+
                 -- 阶段 6：列出最终动作、确认、执行（真正的传输与记录）
                 putStrLn "\n[6/6] Sync and record files ..."
-                showSummary pairs1'' pairs2''
+                showSummary pairs1''' pairs2'''
+                showRenamePlans renames1 renames2
 
                 -- 只剩冲突时没有任何要执行的东西（'execute' 对冲突本就是空操作）
                 -- → 不用确认，直接跑到底退出（用户 2026-09-23 定）。
-                yes <- if hasApplicableAction pairs1'' pairs2''
+                yes <- if hasApplicableAction pairs1''' pairs2'''
+                          || not (null renames1) || not (null renames2)
                            then askYesNo opts "\nProceed? [y/N] "
                            else return True
                 if not yes
                     then putStrLn "Aborted."
                     else do
                         -- 文件阶段不设闸门（它就是最后一步）：执行失败会在上面自己报出来。
-                        _ <- execute SKFile mTag side1 side2 pairs1''
-                        _ <- execute SKFile mTag side2 side1 pairs2''
+                        _ <- execute SKFile mTag side1 side2 pairs1''' renames1
+                        _ <- execute SKFile mTag side2 side1 pairs2''' renames2
                         return ()
 
 
@@ -454,6 +462,120 @@ markRecordAdd names (Conflict fs d1 d2, _)
 markRecordAdd names (Added fs d1 d2, _)
     | Set.member (filename fs) names = (Noop fs d1 d2, Just RecordAdd)
 markRecordAdd _ other = other
+
+-- ============================================================================
+-- 重命名检测：本端“要删的旧文件”与“要收的新文件”内容相同时，改名代替传输
+-- ============================================================================
+
+-- | 一次 rename：本端已有 @rpOld@，内容与对端 @rpNew@ 相同，于是改名为 @rpNew@。
+data RenamePlan = RenamePlan
+    { rpOld   :: !BS.ByteString  -- ^ 本端旧名（将消失）
+    , rpNew   :: !BS.ByteString  -- ^ 本端新名（将出现）
+    , rpMode  :: !Int            -- ^ 新名的 mode（取自对端）
+    , rpMtime :: !Integer        -- ^ 新名的 mtime（取自对端，epoch 秒）
+    }
+
+-- | 在本端的动作列表里配对“删除”与“接收”：size 相同、内容哈希相同，
+--   则它们只是同一个文件改了名。
+--
+--   为什么放在内容校验之后：校验已经把“两端 size 相同但内容其实一致”的
+--   假冲突/假传输消掉了；剩下的 Receive 才是真正要搬的字节。这里再对
+--   “要删的旧名 vs 要收的新名”做同样的 SHA-512 比较，命中就只改名。
+--   哈希只算在 size 有交集的候选上（size 不同必然不同内容）。
+--   无状态：不读也不写任何基线字段，每轮现算；不涉及 inode。
+detectRenames
+    :: Side -> Side                                  -- ^ self（动作执行端）、other
+    -> [(FileChange, Maybe SyncAction)]
+    -> IO ([RenamePlan], [(FileChange, Maybe SyncAction)])
+detectRenames self other pairs
+    | null dels || null adds   = return ([], pairs)
+    | otherwise = do
+        let delBySize = Map.fromListWith (++) [ (size fs, [(n, fs)]) | (n, fs) <- dels ]
+            addBySize = Map.fromListWith (++) [ (size fs, [(n, fs)]) | (n, fs) <- adds ]
+            common = Set.toList (Map.keysSet delBySize `Set.intersection` Map.keysSet addBySize)
+        if null common
+            then return ([], pairs)
+            else do
+                putStrLn "\n  Extra rename check ..."
+                hFlush stdout
+                plans <- concat <$> mapM (matchSize delBySize addBySize) common
+                if null plans
+                    then return ([], pairs)
+                    else do
+                        let usedOld = Set.fromList (map rpOld plans)
+                            usedNew = Set.fromList (map rpNew plans)
+                            keep entry = case entry of
+                                (Del fs _ _, Just Remove)    -> not (filename fs `Set.member` usedOld)
+                                (Added fs _ _, Just Receive) -> not (filename fs `Set.member` usedNew)
+                                _                            -> True
+                        return (plans, filter keep pairs)
+  where
+    dels = [ (filename fs, fs) | (Del fs _ _, Just Remove) <- pairs ]
+    adds = [ (filename fs, fs) | (Added fs _ _, Just Receive) <- pairs ]
+
+    -- 同一 size 的候选：先算两端哈希，再按 (size, 哈希) 配对；
+    -- 一个哈希值只消费一个接收条目（同内容多个新名时，其余走正常传输）。
+    matchSize delBySize addBySize sz = do
+        let ds = Map.findWithDefault [] sz delBySize
+            as = Map.findWithDefault [] sz addBySize
+        dhs <- mapM (\(n, fs) -> do
+                         mh <- hashSideContent self (nameToPath n)
+                         return (n, fs, mh)) ds
+        ahs <- mapM (\(n, fs) -> do
+                         mh <- hashSideContent other (nameToPath n)
+                         return (n, fs, mh)) as
+        let addMap = Map.fromListWith (++)
+                [ (h, [(n, fs)]) | (n, fs, Just h) <- ahs ]
+        return (go dhs addMap [])
+
+    go [] _ acc = acc
+    go ((n, _fs, mh) : rest) addMap acc = case mh of
+        Nothing -> go rest addMap acc
+        Just h -> case Map.lookup h addMap of
+            Just ((an, afs) : more) ->
+                let addMap' = if null more then Map.delete h addMap
+                                           else Map.insert h more addMap
+                in go rest addMap'
+                      (RenamePlan n an (mode afs) (posixSecs (mtime afs)) : acc)
+            _ -> go rest addMap acc
+
+-- | 确认之前把 rename 计划列出来：用户看到的“最终动作”里必须包含它。
+showRenamePlans :: [RenamePlan] -> [RenamePlan] -> IO ()
+showRenamePlans ps1 ps2 =
+    let ps = ps1 ++ ps2
+    in unless (null ps) $ do
+        putStrLn $ "\nRenaming instead of transferring (" ++ show (length ps) ++ "):"
+        forM_ ps $ \p -> putStrLn $ "  " ++ nameToPath (rpOld p)
+                                     ++ " -> " ++ nameToPath (rpNew p)
+
+-- | 在本端执行一次改名，成功后把两端基线都记上：旧名删除、新名新增。
+renameEnd :: SyncKind -> Side -> Side -> Maybe String -> RenamePlan -> IO Bool
+renameEnd kind self other mTag p = do
+    let from = nameToPath (rpOld p)
+        to   = nameToPath (rpNew p)
+    putStrLn $ "  " ++ kindRenameVerb kind ++ " " ++ from ++ " -> " ++ to
+    r <- renameSide self from to (rpMode p) (rpMtime p)
+    case r of
+        Left e -> do
+            putStrLn $ "  " ++ e
+            return False
+        Right () -> do
+            appendEnd kind self  mTag RecDelete (nameToPath (rpOld p))
+            appendEnd kind other mTag RecDelete (nameToPath (rpOld p))
+            appendEnd kind self  mTag RecAdd    (nameToPath (rpNew p))
+            appendEnd kind other mTag RecAdd    (nameToPath (rpNew p))
+            return True
+
+-- | 本端改名：本地直接 rename；远端发 @move@（内容不经过网络）。
+renameSide :: Side -> FilePath -> FilePath -> Int -> Integer -> IO (Either String ())
+renameSide (Lcl root) from to md mt =
+    renameFileVerified (root </> from) (root </> to) md mt
+renameSide (Rmt hh) from to md mt = do
+    r <- call hh (Msg.cmd "move" [ ("from",  Msg.str from)
+                                  , ("to",    Msg.str to)
+                                  , ("mode",  Msg.int (fromIntegral md))
+                                  , ("mtime", Msg.int mt) ])
+    return (either Left (const (Right ())) r)
 
 -- | 取某一端文件内容的 SHA512（本地流式哈希，远端用 hash 命令）；读不到返回 Nothing
 --
@@ -599,9 +721,9 @@ syncLinkPhase opts profile mTag mHost1 path1 mHost2 path2 = do
                             return False
                         else do
                             applied <- withHelpers mHost1 path1 mHost2 path2 profile $ \side1 side2 -> do
-                                ok1 <- execute SKLink mTag side1 side2 pairs1'
+                                ok1 <- execute SKLink mTag side1 side2 pairs1' []
                                 discardLocal side1 mTag pairs1'
-                                ok2 <- execute SKLink mTag side2 side1 pairs2'
+                                ok2 <- execute SKLink mTag side2 side1 pairs2' []
                                 discardLocal side2 mTag pairs2'
                                 return (ok1 && ok2)
                             unless applied $
@@ -759,6 +881,9 @@ kindDeleteVerb :: SyncKind -> String
 kindDeleteVerb SKFile = "rm"
 kindDeleteVerb SKLink = "unlink"
 
+kindRenameVerb :: SyncKind -> String
+kindRenameVerb _ = "mv"
+
 -- | 协议里的 "kind" 字段：文件与链接共用同一套命令（helper 侧只差"内容是什么/怎么落地"）
 kindName :: StateKind -> Msg.Value
 kindName FileKind = Msg.str "file"
@@ -849,17 +974,20 @@ hasUnresolved pairs1 pairs2 = any unresolved (pairs1 ++ pairs2)
 
 -- | 执行一侧的所有操作（文件/链接阶段共用，动作按 kind 区分）。
 --
---   顺序固定为：**先"纯纪录"的动作**（只写状态、不动文件内容），**再删除，最后传输**
---   —— 纯纪录是双方内容已经一致、只补状态的事，先落地它，确认环节里出现过的东西
---   就不会因为后面的动作而变卦。
+--   顺序固定为：**先“纯纪录”的动作**（只写状态、不动文件内容），**再改名，
+--   再删除，最后传输** —— 纯纪录是双方内容已经一致、只补状态的事，先落地它，
+--   确认环节里出现过的东西就不会因为后面的动作而变卦。
+--   改名放在删除与传输之前：它替代的正是“删旧 + 传新”这一对。
 --
---   返回值 = **每个动作都真的落地了**（删除真删了、链接真建上了）。
+--   返回值 = **每个动作都真的落地了**（删除真删了、改名真改了、链接真建上了）。
 --   链接阶段用它当闸门的一部分：只要有一个动作没落地，两端链接结构就仍不一致
 --   → 文件阶段不做（见 'syncLinkPhase' / 'runSync' 阶段 3）。
---   没落地的动作**不写记录**：记录等于断言"这件事发生了"，写了会让基线撒谎、
+--   没落地的动作**不写记录**：记录等于断言“这件事发生了”，写了会让基线撒谎、
 --   把分歧在下一轮隐掉；留原样才能下一轮重新发现它。
-execute :: SyncKind -> Maybe String -> Side -> Side -> [(FileChange, Maybe SyncAction)] -> IO Bool
-execute kind mTag self other pairs = do
+execute
+    :: SyncKind -> Maybe String -> Side -> Side
+    -> [(FileChange, Maybe SyncAction)] -> [RenamePlan] -> IO Bool
+execute kind mTag self other pairs renames = do
     let receives   = [ (nameToPath (filename fs), mode fs, posixSecs (mtime fs))
                      | (Added     fs _ _, Just Receive)       <- pairs ]
         removes    = [ (nameToPath (filename fs), d1, d2)
@@ -880,6 +1008,9 @@ execute kind mTag self other pairs = do
             putStrLn $ "  del " ++ relPath
             appendEnd kind self  mTag RecDelete relPath
             appendEnd kind other mTag RecDelete relPath
+    okRenames <- if null renames
+        then return True
+        else and <$> forM renames (renameEnd kind self other mTag)
     okRemoves <- if null removes
         then return True
         else do
@@ -901,7 +1032,7 @@ execute kind mTag self other pairs = do
             and <$> forM receives (\(relPath, srcMode, srcMtime) -> do
                 putStrLn $ "  " ++ kindVerb kind ++ " " ++ relPath
                 copyEndToEnd kind other self mTag relPath srcMode srcMtime)
-    return (okRemoves && okReceives)
+    return (okRenames && okRemoves && okReceives)
 
 -- ============================================================================
 -- End 操作

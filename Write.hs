@@ -428,6 +428,36 @@ removeFileSafe fp = do
     exists <- doesFileExist target
     if exists then removeFile target else return ()
 
+-- | 把本端已有的文件改名成新名字（重命名检测的落地），并设好目标属性。
+--
+--   与写文件 / 删文件同一套路径透明度：末端是链接时作用于它指向的真实文件
+--   （链接本身留下）。目标必须不存在 —— @rename(2)@ 会静默覆盖已存在的文件，
+--   而扫描之后才出现的东西不能被吃掉。
+renameFileVerified
+    :: FilePath    -- ^ 源（本端已有）
+    -> FilePath    -- ^ 目标（本端将出现）
+    -> Int         -- ^ 目标 mode
+    -> Integer     -- ^ 目标 mtime（epoch 秒）
+    -> IO (Either String ())
+renameFileVerified srcPath dstPath mode_ mtime_ = do
+    src <- resolveLeafLink srcPath
+    dst <- resolveLeafLink dstPath
+    exists <- doesFileExist dst
+    if exists
+        then return $ Left "rename target already exists; target untouched"
+        else do
+            mk <- ensureDirChain (takeDirectory dst)
+            case mk of
+                Left e -> return (Left e)
+                Right () -> do
+                    r <- try (renameFile src dst)
+                    case r of
+                        Left e -> return $ Left ("cannot rename: " ++ show (e :: IOException))
+                        Right () -> do
+                            setFileMode dst (fromIntegral mode_)
+                            setFileTimes dst (fromIntegral mtime_) (fromIntegral mtime_)
+                            return (Right ())
+
 -- ============================================================================
 -- GETIGNORE — 通过 helper 协议读取远端 ignore 元信息
 -- ============================================================================

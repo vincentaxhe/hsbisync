@@ -199,6 +199,11 @@ SYNC PROCEDURE
          the confirmation; only after confirming are they really transferred and
          deleted, and the new baseline is written. If only unresolvable
          conflicts remain, the confirmation is skipped.
+         If a local file that is about to be deleted and a file that is about
+         to be received have the same size and the SHA-512 check above says
+         their contents match, the local file is simply renamed to the new
+         name; no content is transferred. On a remote end the same happens
+         through the helper's move command.
          Writes to disk are atomic: a .hsbisync-tmp<pid>-<seq>.tmp file is
          created in the target's directory, given the right mode and mtime, and
          renamed onto the target name only after the hash check passes.
