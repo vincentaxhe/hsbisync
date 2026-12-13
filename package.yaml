@@ -1,5 +1,5 @@
 name:                hsbisync
-version:             0.7.0
+version:             0.7.1
 github:              "vincentaxhe/hsbisync"
 license:             MIT
 author:              "Vincent"
@@ -32,10 +32,15 @@ executables:
     - cbits/blake3.c
     - cbits/blake3_dispatch.c
     - cbits/blake3_portable.c
-    - cbits/blake3_avx2.c
-    - cbits/blake3_sse2.c
-    - cbits/blake3_sse41.c
     - cbits/blake3_wrap.c
+    # AVX2/SSE 实现只在 x86_64 上编译：其他架构没有 <immintrin.h>，
+    # 会在 aarch64 上直接编译失败；非 x86 走 blake3_portable.c。
+    when:
+    - condition: arch(x86_64)
+      c-sources:
+      - cbits/blake3_avx2.c
+      - cbits/blake3_sse2.c
+      - cbits/blake3_sse41.c
     include-dirs:
     - cbits
     # AVX2/SSE4.1 由 cbits 里的 #pragma GCC target 控制，不需要全局 -mavx2
