@@ -296,7 +296,7 @@ syncFilePhases opts profile mTag mHost1 path1 mHost2 path2 = do
     --   输出（用户 2026-09-22）：不统计条数 —— 想看变化看第 5 步的初步统计，
     --   这一步只留阶段标题。
     putStrLn "\n[4/6] Reading states ..."
-    ((_label1, (last1, cur1), rmdir1, _), (_label2, (last2, cur2), rmdir2, _)) <-
+    ((_label1, (last1, cur1), rmdir1, _, links1), (_label2, (last2, cur2), rmdir2, _, links2)) <-
         concurrently (readSideK SKFile mTag mHost1 path1) (readSideK SKFile mTag mHost2 path2)
 
     -- 第 4 步的收尾：扫描本来就要进入/查看/离开每一个目录，空判定是顺带得出的，
@@ -332,13 +332,18 @@ syncFilePhases opts profile mTag mHost1 path1 mHost2 path2 = do
         else withHelpers mHost1 path1 mHost2 path2 profile $ \side1 side2 -> do
                 -- 额外内容校验：冲突的、或要传输的，只要两端 size 相同就静默核对内容；
                 -- 一致的“只更新属性并记录”，不一致的维持原判（见 'verifySameSizeCandidates'）。
-                (pairs1'', pairs2'') <- verifySameSizeCandidates idx1 idx2 side1 side2 pairs1' pairs2'
+                -- 深层链接（穿透后遇到的链接）跳过内容校验与 rename 检测：
+                -- 它们的“内容”是指向字符串，不能用 hashFile（会读到目标文件）。
+                let links1Set = Set.fromList links1
+                    links2Set = Set.fromList links2
+                    linkSetAll = links1Set `Set.union` links2Set
+                (pairs1'', pairs2'') <- verifySameSizeCandidates idx1 idx2 side1 side2 linkSetAll pairs1' pairs2'
 
                 -- 重命名检测：放在内容校验之后 —— 上一步已经消掉了“内容其实相同”
                 -- 的假传输；这里再对“本端要删的旧名 vs 要收的新名”做同样的
                 -- BLAKE3 比较，命中就只改名、不搬字节。无状态，不碰基线。
-                (renames1, pairs1''') <- detectRenames side1 side2 pairs1''
-                (renames2, pairs2''') <- detectRenames side2 side1 pairs2''
+                (renames1, pairs1''') <- detectRenames side1 side2 linkSetAll pairs1''
+                (renames2, pairs2''') <- detectRenames side2 side1 linkSetAll pairs2''
 
                 -- 阶段 6：列出最终动作、确认、执行（真正的传输与记录）
                 putStrLn "\n[6/6] Sync and record files ..."
@@ -356,7 +361,9 @@ syncFilePhases opts profile mTag mHost1 path1 mHost2 path2 = do
                     else do
                         -- 文件阶段不设闸门（它就是最后一步）：执行失败会在上面自己报出来。
                         _ <- execute SKFile mTag side1 side2 pairs1''' renames1
+                                     (Set.fromList links1) (Set.fromList links2)
                         _ <- execute SKFile mTag side2 side1 pairs2''' renames2
+                                     (Set.fromList links2) (Set.fromList links1)
                         return ()
 
 
@@ -393,10 +400,11 @@ verifySameSizeCandidates
     :: Map.Map BS.ByteString FileState             -- ^ root1 当前状态索引（'indexStates'）
     -> Map.Map BS.ByteString FileState             -- ^ root2 当前状态索引
     -> Side -> Side
+    -> Set.Set BS.ByteString                      -- ^ 深层链接（文件阶段记录为条目的链接）
     -> [(FileChange, Maybe SyncAction)]          -- ^ pairs1
     -> [(FileChange, Maybe SyncAction)]          -- ^ pairs2
     -> IO ([(FileChange, Maybe SyncAction)], [(FileChange, Maybe SyncAction)])
-verifySameSizeCandidates idx1 idx2 side1 side2 pairs1 pairs2 = do
+verifySameSizeCandidates idx1 idx2 side1 side2 linkSet pairs1 pairs2 = do
     -- 两端合并只看一次：旧写法把 @pairs1 ++ pairs2@ 在下面拼了三遍，
     -- 每次都要把 400 万条的 spine 重走一遍。
     let allPairs = pairs1 ++ pairs2
@@ -406,8 +414,9 @@ verifySameSizeCandidates idx1 idx2 side1 side2 pairs1 pairs2 = do
         sameSize n = case (Map.lookup n idx1, Map.lookup n idx2) of
             (Just a, Just b) -> size a == size b
             _                -> False
+        -- 深层链接的“内容”是指向字符串，不是目标文件；不能用 hashFile 比。
         sized = [ (n, if Set.member n conflictNames then CandConflict else CandTransfer)
-                | n <- names, sameSize n ]
+                | n <- names, sameSize n, not (Set.member n linkSet) ]
     if null sized
         then return (pairs1, pairs2)
         else do
@@ -494,9 +503,10 @@ data RenamePlan = RenamePlan
 --   无状态：不读也不写任何基线字段，每轮现算；不涉及 inode。
 detectRenames
     :: Side -> Side                                  -- ^ self（动作执行端）、other
+    -> Set.Set BS.ByteString                         -- ^ 深层链接（不参与 rename 配对）
     -> [(FileChange, Maybe SyncAction)]
     -> IO ([RenamePlan], [(FileChange, Maybe SyncAction)])
-detectRenames self other pairs
+detectRenames self other linkSet pairs
     | null dels || null adds   = return ([], pairs)
     | otherwise = do
         let delBySize = Map.fromListWith (++) [ (size fs, [(n, fs)]) | (n, fs) <- dels ]
@@ -526,8 +536,10 @@ detectRenames self other pairs
                                 _                            -> True
                         return (plans, filter keep pairs)
   where
-    dels = [ (filename fs, fs) | (Del fs _ _, Just Remove) <- pairs ]
-    adds = [ (filename fs, fs) | (Added fs _ _, Just Receive) <- pairs ]
+    dels = [ (filename fs, fs) | (Del fs _ _, Just Remove) <- pairs
+                               , not (Set.member (filename fs) linkSet) ]
+    adds = [ (filename fs, fs) | (Added fs _ _, Just Receive) <- pairs
+                               , not (Set.member (filename fs) linkSet) ]
 
     -- 同一 size 的候选：用批量取到的两端哈希按 (size, 哈希) 配对；
     -- 一个哈希值只消费一个接收条目（同内容多个新名时，其余走正常传输）。
@@ -572,10 +584,10 @@ renameEnd kind self other mTag p = do
         -- 这个文件既不会改名也不会传，不如直接中止。
         Left e -> fatal ("rename " ++ from ++ " -> " ++ to ++ " failed: " ++ e)
         Right () -> do
-            appendEnd kind self  mTag RecDelete (nameToPath (rpOld p))
-            appendEnd kind other mTag RecDelete (nameToPath (rpOld p))
-            appendEnd kind self  mTag RecAdd    (nameToPath (rpNew p))
-            appendEnd kind other mTag RecAdd    (nameToPath (rpNew p))
+            appendEnd kind self  mTag RecDelete (nameToPath (rpOld p)) False
+            appendEnd kind other mTag RecDelete (nameToPath (rpOld p)) False
+            appendEnd kind self  mTag RecAdd    (nameToPath (rpNew p)) False
+            appendEnd kind other mTag RecAdd    (nameToPath (rpNew p)) False
             return True
 
 -- | 本端改名：本地直接 rename；远端发 @move@（内容不经过网络）。
@@ -707,7 +719,7 @@ syncLinkPhase
     -> Maybe String -> FilePath -> Maybe String -> FilePath -> IO Bool
 syncLinkPhase opts profile mTag mHost1 path1 mHost2 path2 = do
     putStrLn "\n[3/6] Syncing symlinks ..."
-    ((_label1, (last1, cur1), _, tombs1), (_label2, (last2, cur2), _, tombs2)) <-
+    ((_label1, (last1, cur1), _, tombs1, _), (_label2, (last2, cur2), _, tombs2, _)) <-
         concurrently (readSideK SKLink mTag mHost1 path1) (readSideK SKLink mTag mHost2 path2)
 
     -- 链接的删除要能再传播一步：本轮读状态时被 link_deleted 抹掉的墓碑，若对端
@@ -748,9 +760,9 @@ syncLinkPhase opts profile mTag mHost1 path1 mHost2 path2 = do
                             return False
                         else do
                             applied <- withHelpers mHost1 path1 mHost2 path2 profile $ \side1 side2 -> do
-                                ok1 <- execute SKLink mTag side1 side2 pairs1' []
+                                ok1 <- execute SKLink mTag side1 side2 pairs1' [] Set.empty Set.empty
                                 discardLocal side1 mTag pairs1'
-                                ok2 <- execute SKLink mTag side2 side1 pairs2' []
+                                ok2 <- execute SKLink mTag side2 side1 pairs2' [] Set.empty Set.empty
                                 discardLocal side2 mTag pairs2'
                                 return (ok1 && ok2)
                             unless applied $
@@ -916,30 +928,32 @@ kindName :: StateKind -> Msg.Value
 kindName FileKind = Msg.str "file"
 kindName LinkKind = Msg.str "link"
 
--- | 读取一端的状态：(label, (上次状态, 当前状态), 本次扫描发起过的每一次 rmdir, 墓碑)
+-- | 读取一端的状态：(label, (上次状态, 当前状态), 本次扫描发起过的每一次 rmdir, 墓碑, 文件阶段里的链接)
 --
 --   悬空链接没有特殊处理：扫描只是扫不到那里的东西。
 --   第三项只对**文件**扫描有意义：链接扫描不清理（见 'State.currentStateWith'）。
 --   第四项（墓碑）只对链接有意义：本轮被 @link_deleted@ 抹掉的条目，见 'lastStateKindT'。
+--   第五项是文件阶段穿透后遇到的链接（见 'State.EntryKind' 的 'LinkEntry'）：
+--   它们被当作条目同步，但传输/删除要用链接的方式。
 readSideK
     :: SyncKind -> Maybe String -> Maybe String -> FilePath
-    -> IO (String, ([FileState], [FileState]), [(FilePath, Bool)], [FileState])
+    -> IO (String, ([FileState], [FileState]), [(FilePath, Bool)], [FileState], [BS.ByteString])
 readSideK kind mTag mHost path =
     case mHost of
         Nothing -> do
             (l, tombs) <- case kind of
                 SKFile -> (\s -> (s, [])) <$> lastStateKind FileKind path mTag
                 SKLink -> lastStateKindT LinkKind path mTag
-            (c, rmdirs) <- case kind of
+            (c, rmdirs, links) <- case kind of
                 SKFile -> currentStateWith True path
-                SKLink -> (\s -> (s, [])) <$> currentLinkState path
-            return ("local", (l, c), rmdirs, tombs)
+                SKLink -> (\s -> (s, [], [])) <$> currentLinkState path
+            return ("local", (l, c), rmdirs, tombs, links)
         Just host -> do
             hh <- spawnHelper host path (fromMaybe "" mTag)
-            (l, _, tombs)   <- getHelperStates hh "last"  (kindState kind)
-            (c, rmdirs, _)  <- getHelperStates hh "state" (kindState kind)
+            (l, _, tombs, _)      <- getHelperStates hh "last"  (kindState kind)
+            (c, rmdirs, _, links) <- getHelperStates hh "state" (kindState kind)
             destroyHelper hh
-            return ("ssh " ++ host, (l, c), rmdirs, tombs)
+            return ("ssh " ++ host, (l, c), rmdirs, tombs, links)
 
 -- | 读对端状态：which = "state"（本次扫描）或 "last"（上次基线）
 --
@@ -949,7 +963,7 @@ readSideK kind mTag mHost path =
 --   （本轮被 deleted 抹掉的条目，形状同 @entries@）。
 getHelperStates
     :: HelperHandle -> String -> StateKind
-    -> IO ([FileState], [(FilePath, Bool)], [FileState])
+    -> IO ([FileState], [(FilePath, Bool)], [FileState], [BS.ByteString])
 getHelperStates hh which kind = do
     r <- call hh (Msg.cmd which [("kind", kindName kind)])
     case r of
@@ -957,8 +971,14 @@ getHelperStates hh which kind = do
         Right v  -> case Msg.field "entries" v of
             Just e  -> return ( parseStateValue e
                               , Msg.fieldBools "rmdir" v
-                              , maybe [] parseStateValue (Msg.field "tombstones" v) )
+                              , maybe [] parseStateValue (Msg.field "tombstones" v)
+                              , parseNameList (Msg.field "linkfiles" v) )
             Nothing -> fatal (which ++ ": response has no \"entries\"")
+  where
+    -- @linkfiles@ 是一个字节串数组（相对路径）；缺失 = 空列表。
+    parseNameList v = case v >>= Msg.asArr of
+        Just xs -> [ b | x <- xs, Just b <- [Msg.asStr x] ]
+        Nothing -> []
 
 -- ============================================================================
 -- Helper 管理
@@ -1016,28 +1036,29 @@ hasUnresolved pairs1 pairs2 = any unresolved (pairs1 ++ pairs2)
 --   把分歧在下一轮隐掉；留原样才能下一轮重新发现它。
 execute
     :: SyncKind -> Maybe String -> Side -> Side
-    -> [(FileChange, Maybe SyncAction)] -> [RenamePlan] -> IO Bool
-execute kind mTag self other pairs renames = do
-    let receives   = [ (nameToPath (filename fs), mode fs, posixSecs (mtime fs))
+    -> [(FileChange, Maybe SyncAction)] -> [RenamePlan]
+    -> Set.Set BS.ByteString -> Set.Set BS.ByteString -> IO Bool
+execute kind mTag self other pairs renames selfLinks otherLinks = do
+    let receives   = [ (nameToPath (filename fs), filename fs, mode fs, posixSecs (mtime fs))
                      | (Added     fs _ _, Just Receive)       <- pairs ]
-        removes    = [ (nameToPath (filename fs), d1, d2)
+        removes    = [ (nameToPath (filename fs), filename fs, d1, d2)
                      | (Del   fs d1 d2, Just Remove)      <- pairs ]
-        recordAdds = [ nameToPath (filename fs)
+        recordAdds = [ (nameToPath (filename fs), Set.member (filename fs) selfLinks)
                      | (Noop fs _ _, Just RecordAdd)     <- pairs ]
         recordDels = [ nameToPath (filename fs)
                      | (Del   fs _ _, Just RecordDelete)  <- pairs ]
     unless (null recordAdds) $ do
         putStrLn $ "\nRecording as added (" ++ show (length recordAdds) ++ ")..."
-        forM_ recordAdds $ \relPath -> do
+        forM_ recordAdds $ \(relPath, isLink) -> do
             putStrLn $ "  add " ++ relPath
-            appendEnd kind self  mTag RecAdd relPath
-            appendEnd kind other mTag RecAdd relPath
+            appendEnd kind self  mTag RecAdd relPath isLink
+            appendEnd kind other mTag RecAdd relPath isLink
     unless (null recordDels) $ do
         putStrLn $ "\nRecording as deleted (" ++ show (length recordDels) ++ ")..."
         forM_ recordDels $ \relPath -> do
             putStrLn $ "  del " ++ relPath
-            appendEnd kind self  mTag RecDelete relPath
-            appendEnd kind other mTag RecDelete relPath
+            appendEnd kind self  mTag RecDelete relPath False
+            appendEnd kind other mTag RecDelete relPath False
     okRenames <- if null renames
         then return True
         else and <$> forM renames (renameEnd kind self other mTag)
@@ -1045,9 +1066,12 @@ execute kind mTag self other pairs renames = do
         then return True
         else do
             putStrLn $ "\nReceiving then record (" ++ show (length receives) ++ ")..."
-            and <$> forM receives (\(relPath, srcMode, srcMtime) -> do
-                putStrLn $ "  " ++ kindVerb kind ++ " " ++ relPath
-                copyEndToEnd kind other self mTag relPath srcMode srcMtime)
+            and <$> forM receives (\(relPath, name, srcMode, srcMtime) -> do
+                let transferKind =
+                        if kind == SKFile && Set.member name otherLinks
+                            then SKLink else kind
+                putStrLn $ "  " ++ kindVerb transferKind ++ " " ++ relPath
+                copyEndToEnd transferKind kind other self mTag relPath srcMode srcMtime)
     -- 删除放在传输之后（不跳过）：顺序只是把删除推迟到最后，
     -- 让传输与改名先落地；传输失败时删除仍按计划执行。
     okRemoves <-
@@ -1055,13 +1079,16 @@ execute kind mTag self other pairs renames = do
             then return True
             else do
                 putStrLn $ "\nDeleting then record (" ++ show (length removes) ++ ")..."
-                and <$> forM removes (\(relPath, _, _) -> do
-                    putStrLn $ "  " ++ kindDeleteVerb kind ++ " " ++ relPath
-                    ok <- delEnd kind self relPath
+                and <$> forM removes (\(relPath, name, _, _) -> do
+                    let delKind =
+                            if kind == SKFile && Set.member name selfLinks
+                                then SKLink else kind
+                    putStrLn $ "  " ++ kindDeleteVerb delKind ++ " " ++ relPath
+                    ok <- delEnd delKind self relPath
                     if ok
                         then do
-                            appendEnd kind self  mTag RecDelete relPath
-                            appendEnd kind other mTag RecDelete relPath
+                            appendEnd kind self  mTag RecDelete relPath False
+                            appendEnd kind other mTag RecDelete relPath False
                         -- 没删成 → **不写记录**：留原样，下一轮才会重新发现这个分歧
                         else return ()
                     return ok)
@@ -1098,15 +1125,16 @@ delEnd SKLink (Rmt hh) relPath = do
                 return False
             _         -> return True
 
-appendEnd :: SyncKind -> Side -> Maybe String -> Rec -> FilePath -> IO ()
-appendEnd kind (Lcl root) mTag rec relPath =
+appendEnd :: SyncKind -> Side -> Maybe String -> Rec -> FilePath -> Bool -> IO ()
+appendEnd kind (Lcl root) mTag rec relPath isLink =
     case rec of
         RecDelete -> appendDeletedKind (kindState kind) root mTag relPath
-        RecAdd    -> appendAddedKind   (kindState kind) root mTag relPath
-appendEnd kind (Rmt hh) _mTag rec relPath = do
+        RecAdd    -> appendAddedKind   (kindState kind) root mTag relPath isLink
+appendEnd kind (Rmt hh) _mTag rec relPath isLink = do
     let cmd = case rec of RecAdd -> "add"; RecDelete -> "delete"
     res <- call hh (Msg.cmd cmd [ ("kind", kindName (kindState kind))
-                                , ("path", Msg.str relPath) ])
+                                , ("path", Msg.str relPath)
+                                , ("link", Msg.JBool isLink) ])
     case res of
         Left err -> fatal ("remote " ++ cmd ++ " failed: " ++ err)
         Right _  -> return ()
@@ -1117,15 +1145,16 @@ appendEnd kind (Rmt hh) _mTag rec relPath = do
 --   **传输错误一律致命**（哈希不符、连接中断、源被截断）：
 --   不再收集错误继续跑后面的文件 —— 停在出错的位置，删除也不会执行，
 --   旧文件留在盘上，重跑即可。
-copyEndToEnd :: SyncKind -> Side -> Side -> Maybe String -> FilePath -> Int -> Integer -> IO Bool
-copyEndToEnd kind src dst mTag relPath srcMode srcMtime = do
-    result <- transferContent kind src dst relPath srcMode srcMtime
+copyEndToEnd :: SyncKind -> SyncKind -> Side -> Side -> Maybe String -> FilePath -> Int -> Integer -> IO Bool
+copyEndToEnd transferKind recordKind src dst mTag relPath srcMode srcMtime = do
+    result <- transferContent transferKind src dst relPath srcMode srcMtime
     case result of
         Left err -> fatal err
         Right () -> do
             putStrLn "    verified OK"
-            appendEnd kind dst mTag RecAdd relPath
-            appendEnd kind src mTag RecAdd relPath
+            let isLink = transferKind == SKLink && recordKind == SKFile
+            appendEnd recordKind dst mTag RecAdd relPath isLink
+            appendEnd recordKind src mTag RecAdd relPath isLink
             return True
 
 -- | 执行内容传输。**文件一律流式**（一块 64 KiB，内存 O(1)，与是不是 ssh 无关）：

@@ -159,8 +159,9 @@ SYNC PROCEDURE
              walked as a directory, a link to a file is recorded as an ordinary
              file (size/mtime taken from the target);
 
-           * after that one hop, any further link is not followed and is not
-             recorded as a file - the link itself is synced by step 3;
+           * after that one hop, a further link is not entered, but the link
+             itself is recorded as an entry (size/mtime from lstat) and is
+             copied, updated or deleted as a link;
 
            * a link pointing to another link, or a dangling link, is not
              followed either.

@@ -5,7 +5,7 @@ import Fail (fatal)
 import Control.Exception (catch, IOException, try)
 import Control.Monad (filterM, when)
 import Data.Bits ((.&.))
-import Data.List (isPrefixOf, foldl')
+import Data.List (isPrefixOf)
 import Data.Maybe (fromMaybe, isJust)
 import Data.Time (UTCTime)
 import Data.Time.Clock.POSIX (posixSecondsToUTCTime, utcTimeToPOSIXSeconds)
@@ -145,7 +145,7 @@ readIgnore root = do
 --
 --   **只读**：不会改动文件树（@hsbisync diff@ 用的就是它）。
 currentState :: FilePath -> IO [FileState]
-currentState root = fst <$> currentStateWith False root
+currentState root = (\(fs, _, _) -> fs) <$> currentStateWith False root
 
 -- | 扫描 root 目录：返回（文件的 FileState 列表, 本次**每一次 rmdir 尝试**）。
 --
@@ -162,14 +162,14 @@ currentState root = fst <$> currentStateWith False root
 --   （竞态 / 挂载点 EBUSY / 权限 / 只读文件系统），由主控端上报，不在这里吞掉。
 --
 --   同步流程用 @cleanup = True@；只读预览（diff）用 'currentState'。
-currentStateWith :: Bool -> FilePath -> IO ([FileState], [(FilePath, Bool)])
+currentStateWith :: Bool -> FilePath -> IO ([FileState], [(FilePath, Bool)], [BS.ByteString])
 currentStateWith cleanup root = do
     ign <- readIgnore root
     mRootId <- dirIdent root
     let seed = maybe [] (:[]) mRootId
     res <- scanRelFrom cleanup False seed root root "" BS.empty ign
     -- 文件条目在扫描时就构造好了（'fileStateOf'），这里不再逐条重查 / 转换
-    return (srFiles res, srRmdir res)
+    return (srFiles res, srRmdir res, srLinks res)
 
 -- | 把 stat 结果就地变成 'FileState'（扫描时调用，避免把 FileStatus 留在列表里）
 fileStateOf :: BS.ByteString -> FileStatus -> FileState
@@ -200,6 +200,7 @@ data EntryKind
     = SkipEntry   -- ^ 悬空链接 / 扫描期间消失：整条跳过
     | DirEntry    -- ^ 目录（含指向目录的链接）：递归进去取内容（目录自身不记条目）
     | FileEntry   -- ^ 文件（含指向文件的链接）：记为条目（size/mtime 取自跟随后的目标）
+    | NestedLinkEntry   -- ^ 穿透后遇到的链接：记为条目（size/mtime 取链接自身），原样同步链接，不进入
     deriving (Eq, Show)
 
 -- | 分类一个条目。返回 @(类型, 跟随后的 stat, 是否来自链接穿透)@。
@@ -222,7 +223,7 @@ classifyEntry inLink path = do
         Right st
             | isSymbolicLink st ->
                 if inLink
-                    then return (SkipEntry, Nothing, False)   -- 穿透后不再跟
+                    then return (NestedLinkEntry, Just st, False)   -- 穿透后：记录链接本身，不进入
                     else followOne path
             | isDirectory st -> return (DirEntry, Nothing, False)
             | otherwise      -> return (FileEntry, Just st, False)
@@ -254,12 +255,13 @@ data ScanResult = ScanResult
     { srFiles   :: [FileState]            -- ^ 本目录及其子树里的文件（相对 root 的名字）+ 属性
     , srRmdir   :: [(FilePath, Bool)]     -- ^ 发起过的 rmdir：相对路径 + 是否真的删掉（深 → 浅）
     , srRemoved :: Bool                   -- ^ 本目录**自身**是否刚被删掉
+    , srLinks   :: [BS.ByteString]        -- ^ 文件阶段里“穿透后遇到的链接”的相对路径
     }
 
 -- | 空结果：软链接环 / 扫描期间消失 —— 没有文件，也没发起过 rmdir，自身不视为已删
 --   （那些条目还留在盘上，所以上层目录不该被判空）
 emptyScan :: ScanResult
-emptyScan = ScanResult [] [] False
+emptyScan = ScanResult [] [] False []
 
 -- | rmdir 一个**已判定为空**的目录；返回是否真的删掉了。
 --
@@ -321,12 +323,13 @@ scanRelFrom cleanup inLink visited root dir relDirStr relDirBS ignoreRules = do
     let isDirFlag (k, _, _) = case k of DirEntry -> True; _ -> False
         ignored  = zipWith (ignores ignoreRules) osPaths (map isDirFlag kinds)
         items    = zip (zip4 fullPaths relStrs relBSs kinds) ignored
-        -- 一次遍历 items，严格累加三个结果：避免 items 被多个惰性列表推导
+        -- 一次遍历 items，严格累加四个结果：避免 items 被多个惰性列表推导
         -- 共享、整份保留；也避免文件条目以 thunk 形式堆到最后才求值。
-        (anyStaying, dirsRev, filesRev) = foldl' step (False, [], []) items
+        (anyStaying, dirsRev, filesRev, linksRev) = foldl' step (False, [], [], []) items
         dirs      = reverse dirsRev       -- 递归子目录：完整路径 + 两条相对路径
         fileStats = reverse filesRev      -- 直接就是 [FileState]
         files     = fileStats
+        linkNames = reverse linksRev      -- 穿透后遇到的链接（相对路径）
 
     subs <- mapM descend dirs
     let relFiles  = fileStats
@@ -353,16 +356,20 @@ scanRelFrom cleanup inLink visited root dir relDirStr relDirBS ignoreRules = do
         { srFiles   = concatMap srFiles subs ++ relFiles
         , srRmdir   = rmdirSub ++ rmdirSelf      -- 深 → 浅：子目录先删，父目录才可能空
         , srRemoved = removed
+        , srLinks   = concatMap srLinks subs ++ linkNames
         }
   where
-    -- 一次遍历 items：累积“是否有留在盘上的条目”、递归目录、文件条目。
+    -- 一次遍历 items：累积“是否有留在盘上的条目”、递归目录、文件条目、链接条目。
     -- 严格累加（BangPatterns + foldl'），不留下 thunk 链。
-    step (!anyS, !ds, !fs) ((fp, relS, relB, (k, mfs, linked)), ign)
-        | ign || k == SkipEntry = (True, ds, fs)
-        | k == DirEntry         = (anyS, (fp, relS, relB, linked) : ds, fs)
+    step (!anyS, !ds, !fs, !ls) ((fp, relS, relB, (k, mfs, linked)), ign)
+        | ign || k == SkipEntry = (True, ds, fs, ls)
+        | k == DirEntry         = (anyS, (fp, relS, relB, linked) : ds, fs, ls)
+        | k == NestedLinkEntry  = case mfs of
+            Just stt -> (anyS, ds, fileStateOf relB stt : fs, relB : ls)
+            Nothing  -> (anyS, ds, fs, ls)
         | otherwise = case mfs of
-            Just stt -> (anyS, ds, fileStateOf relB stt : fs)
-            Nothing  -> (anyS, ds, fs)
+            Just stt -> (anyS, ds, fileStateOf relB stt : fs, ls)
+            Nothing  -> (anyS, ds, fs, ls)
 
     -- 进入子目录：环检测；若这个目录是从链接穿透得来的，后续一律 inLink=True。
     descend (d, relS, relB, linked) = do
@@ -803,14 +810,18 @@ makeRelative root path =
 --
 --   元信息按 kind 取：文件条目用 'statRel'（文件阶段扫出的路径已不含链接），
 --   链接条目用 lstat。
-appendAddedKind :: StateKind -> FilePath -> Maybe String -> FilePath -> IO ()
-appendAddedKind kind root mTag relPath = do
+appendAddedKind :: StateKind -> FilePath -> Maybe String -> FilePath -> Bool -> IO ()
+appendAddedKind kind root mTag relPath isLink = do
     let stateDir = root </> ".bisync" </> fromMaybe "" mTag
         (_, addedName, _) = kindFileNames kind
         addedFp = stateDir </> addedName
     createDirectoryIfMissing True stateDir
     mtbl <- linkTableOf root
-    fs <- statKindRelT mtbl kind root relPath
+    -- 文件阶段的“穿透后链接”用 lstat（链接自身的 size/mtime），
+    -- 普通文件仍用 stat（跟随，指向文件的链接就是文件）。
+    fs <- if isLink && kind == FileKind
+              then statLinkRelT mtbl root relPath
+              else statKindRelT mtbl kind root relPath
     let line = B8.pack (show (size fs) ++ "," ++ show (posixSecs (mtime fs)) ++ ",")
             <> pathToName relPath
             <> BS.singleton 10

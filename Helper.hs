@@ -131,7 +131,7 @@ commandLoop root mTag = go
         "setstat"   -> cmdSetStat   root req
         "settime"   -> cmdSetTime   root req
         "move"      -> cmdMove      root req
-        "add"       -> withPath $ cmdAdd    root mTag kind
+        "add"       -> withPath $ cmdAdd    root mTag kind req
         "delete"    -> withPath $ cmdDelete root mTag kind
         "unlink"    -> withPath $ cmdUnlink root mTag kind
         "hash"      -> withPath $ cmdHash   root mTag kind
@@ -177,8 +177,11 @@ isEOF = catch (hLookAhead stdin >> return False) handler
 --   远端 helper 的 stdout 就是协议，不能自己打印，只能回报给主控端统一展示。
 cmdState :: FilePath -> StateKind -> IO ()
 cmdState root kind = do
-    (sts, rmdirs) <- currentKind kind root
+    (sts, rmdirs, links) <- currentKind kind root
     replyOk $ [ ("entries", Msg.raw (stateBuilder sts)) ]
+           -- 文件阶段穿透后遇到的链接：主控据此用“链接方式”传输/删除它们。
+           -- 链接阶段不产生这个字段（links 为空），字段缺失与空数组等价。
+           ++ [ ("linkfiles", Msg.arr (map Msg.bytes links)) | not (null links) ]
            ++ [ ("rmdir", Msg.arr [ Msg.obj [(p, Msg.JBool ok)] | (p, ok) <- rmdirs ])
               | not (null rmdirs) ]
 
@@ -197,17 +200,18 @@ cmdLast root mTag kind = do
 entries :: [FileState] -> [(String, Msg.Value)]
 entries st = [("entries", Msg.raw (stateBuilder st))]
 
-currentKind :: StateKind -> FilePath -> IO ([FileState], [(FilePath, Bool)])
+currentKind :: StateKind -> FilePath -> IO ([FileState], [(FilePath, Bool)], [BS.ByteString])
 currentKind FileKind root = currentStateWith True root
-currentKind LinkKind root = (\s -> (s, [])) <$> currentLinkState root
+currentKind LinkKind root = (\s -> (s, [], [])) <$> currentLinkState root
 
 -- ============================================================================
 -- ADD / DELETE / UNLINK
 -- ============================================================================
 
-cmdAdd :: FilePath -> Maybe String -> StateKind -> FilePath -> IO ()
-cmdAdd root mTag kind path = do
-    appendAddedKind kind root mTag path
+cmdAdd :: FilePath -> Maybe String -> StateKind -> Msg.Value -> FilePath -> IO ()
+cmdAdd root mTag kind req path = do
+    let isLink = (Msg.asBool =<< Msg.field "link" req) == Just True
+    appendAddedKind kind root mTag path isLink
     replyOk []
 
 cmdDelete :: FilePath -> Maybe String -> StateKind -> FilePath -> IO ()
