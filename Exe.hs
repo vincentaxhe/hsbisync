@@ -324,13 +324,28 @@ syncFilePhases opts profile mTag mHost1 path1 mHost2 path2 = do
         isLinkClash n = any (\p -> n == p || B8.isPrefixOf (p <> B8.singleton '/') n) linkClashes
         withoutClashes = filter (not . isLinkClash . filename)
 
+        -- 结构型冲突在摘要里的两侧标签：链接端带 "(link)"，另一端按文件/目录给出
+        -- 状态。目录本身不是条目（cur 索引里没有 p），所以看基线里有没有该路径下
+        -- 的内容来区分 new / unchanged。
+        lastIdx1 = indexStates last1
+        lastIdx2 = indexStates last2
+        clashLabel p lastIdx curIdx isLink =
+            let tag = case Map.lookup p curIdx of
+                        Just c  -> case Map.lookup p lastIdx of
+                            Nothing -> "new"
+                            Just l | sameFile l c -> "unchanged"
+                                   | otherwise -> "updated"
+                        Nothing -> if hasUnder (Map.keys lastIdx) p then "unchanged" else "new"
+            in if isLink then tag ++ "(link)" else tag
+        typeConflictRows = [ (nameToPath p, clashLabel p lastIdx1 idx1 (Set.member p linkSet1)
+                                                         , clashLabel p lastIdx2 idx2 (Set.member p linkSet2))
+                           | p <- linkClashes ]
+
     -- 阶段 5：计算最终动作（diff + 形式冲突消解 + 额外内容校验）。
     -- 只处理两端扫描出的普通文件；ignore 文件已在阶段 2、软链接已在阶段 3 处理。
     putStrLn "\n[5/6] Computing sync actions ..."
-    unless (null linkClashes) $ do
-        putStrLn $ "\nType conflicts (deep symlink on one end only) ("
-                    ++ show (length linkClashes) ++ "):"
-        forM_ linkClashes $ \p -> putStrLn $ "  - " ++ nameToPath p
+    -- 结构型冲突不传不删，但也不在这里单独提示：它们和普通冲突一起
+    -- 列在第 6 步的 Conflicts 组（用户 2026-12-13 定）。
     -- 计算 + 消解形式冲突（同 size 同整数秒 mtime 的一对直接判作已同步）
     let (stats1, pairs1, stats2, pairs2) =
             sync (withoutClashes last1, withoutClashes last2)
@@ -347,6 +362,8 @@ syncFilePhases opts profile mTag mHost1 path1 mHost2 path2 = do
     showActionResult pairs1' pairs2'
 
     let hasWork = any (isJust . snd) pairs1' || any (isJust . snd) pairs2'
+                    -- 只有结构型冲突时也要进第 6 步：它们要出现在 Conflicts 组里。
+                    || not (null typeConflictRows)
     if not hasWork
         then putStrLn "\nNothing to do."
         else withHelpers mHost1 path1 mHost2 path2 profile $ \side1 side2 -> do
@@ -369,7 +386,7 @@ syncFilePhases opts profile mTag mHost1 path1 mHost2 path2 = do
                 putStrLn "\n[6/6] Sync and record files ..."
                 let mvs = [ (nameToPath (rpOld p), nameToPath (rpNew p))
                           | p <- renames1 ++ renames2 ]
-                showSummary mvs pairs1''' pairs2'''
+                showSummary mvs pairs1''' pairs2''' typeConflictRows
 
                 if optDryRun opts
                     then putStrLn "\nDry run: stopping before execution."
@@ -378,7 +395,7 @@ syncFilePhases opts profile mTag mHost1 path1 mHost2 path2 = do
                         -- → 不用确认，直接跑到底退出（用户 2026-09-23 定）。
                         yes <- if hasApplicableAction pairs1''' pairs2'''
                                   || not (null renames1) || not (null renames2)
-                                   then askReview mvs pairs1''' pairs2'''
+                                   then askReview mvs pairs1''' pairs2''' typeConflictRows
                                    else return True
                         if not yes
                             then putStrLn "Aborted."
@@ -738,7 +755,7 @@ syncLinkPhase opts profile mTag mHost1 path1 mHost2 path2 = do
     if not hasWork
         then return True
         else do
-            showSummary [] pairs1' pairs2'
+            showSummary [] pairs1' pairs2' []
             if optDryRun opts
                 then do
                     putStrLn "\nDry run: stopping after symlink plan."

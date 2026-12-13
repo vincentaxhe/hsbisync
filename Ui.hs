@@ -192,13 +192,24 @@ showActionResult pairs1 pairs2 = do
 --
 --   每组标题带条数：确认后执行阶段会逐条打出文件名，这份清单很容易被
 --   刷出屏幕；条数让用户事后还能对上「刚才到底答应了几件事」。
-showSummary :: [(FilePath, FilePath)] -> [(FileChange, Maybe SyncAction)] -> [(FileChange, Maybe SyncAction)] -> IO ()
-showSummary mvs pairs1 pairs2 =
-    let v = summaryView mvs pairs1 pairs2
+--
+--   @typeConflicts@ 是文件阶段的结构型冲突（同一路径一端是深层链接、另一端不是），
+--   它们不参与执行，和普通冲突一起列在最后一组。标签由调用方算好（链接端带
+--   @(link)@ 后缀），这里只负责显示。
+showSummary
+    :: [(FilePath, FilePath)]
+    -> [(FileChange, Maybe SyncAction)] -> [(FileChange, Maybe SyncAction)]
+    -> [(FilePath, String, String)]
+    -> IO ()
+showSummary mvs pairs1 pairs2 typeConflicts =
+    let v = summaryView mvs pairs1 pairs2 typeConflicts
     in do mapM_ (`showSummaryPart` v) "adMADc"
           showTotal v
 
 -- | 摘要的提取结果：一次提取，供“全部展示 / 单组展示 / Total”复用。
+--
+--   冲突组的标签已经格式化成字符串：普通冲突是 @new@ / @updated@ …，
+--   结构型冲突还会在链接那一端带上 @(link)@。
 data SummaryView = SummaryView
     { svRecAdds :: [FilePath]
     , svRecDels :: [FilePath]
@@ -207,13 +218,14 @@ data SummaryView = SummaryView
     , svAdd2    :: [(FilePath, SideState, SideState)]
     , svDel1    :: [(FilePath, SideState, SideState)]
     , svDel2    :: [(FilePath, SideState, SideState)]
-    , svConf    :: [(FilePath, SideState, SideState)]
+    , svConf    :: [(FilePath, String, String)]
     }
 
 summaryView :: [(FilePath, FilePath)]
             -> [(FileChange, Maybe SyncAction)] -> [(FileChange, Maybe SyncAction)]
+            -> [(FilePath, String, String)]
             -> SummaryView
-summaryView mvs pairs1 pairs2 =
+summaryView mvs pairs1 pairs2 typeConflicts =
     let allPairs = pairs1 ++ pairs2
     in SummaryView
         { svRecAdds = map nameToPath
@@ -229,9 +241,10 @@ summaryView mvs pairs1 pairs2 =
                    | (Del fs d1 d2, Just Remove) <- pairs1 ]
         , svDel2 = [ (nameToPath (filename fs), d1, d2)
                    | (Del fs d1 d2, Just Remove) <- pairs2 ]
-        , svConf = map (\(f, d1, d2) -> (nameToPath f, d1, d2))
-            (dedup [ (f, d1, d2) | (Conflict fs d1 d2, Just Unsolvable) <- allPairs
-                                  , let f = filename fs ])
+        , svConf = typeConflicts
+                ++ map (\(f, d1, d2) -> (nameToPath f, sideStateLabel d1, sideStateLabel d2))
+                       (dedup [ (f, d1, d2) | (Conflict fs d1 d2, Just Unsolvable) <- allPairs
+                                             , let f = filename fs ])
         }
 
 -- | 只打印某一组（交互按键用）：a add / d del / M MV / A ADD / D DEL / c conflicts
@@ -246,7 +259,7 @@ showSummaryPart c v = case c of
     'D' -> do
         dir "root1 DEL" "DEL" (svDel1 v)
         dir "root2 DEL" "DEL" (svDel2 v)
-    'c' -> dir "Conflicts (will skip)" "" (svConf v)
+    'c' -> dirLabels "Conflicts (will skip)" "" (svConf v)
     _   -> return ()
   where
     list title xs = unless (null xs) $ do
@@ -259,6 +272,13 @@ showSummaryPart c v = case c of
             putStrLn $ "  - " ++ lead prefix ++ f
                         ++ "  [r1:" ++ sideStateLabel d1
                         ++ " r2:" ++ sideStateLabel d2 ++ "]"
+
+    -- 冲突组：标签已经是算好的字符串（可能带 "(link)"），不再经过 sideStateLabel。
+    dirLabels title prefix xs = unless (null xs) $ do
+        putStrLn $ "\n" ++ title ++ " (" ++ show (length xs) ++ "):"
+        forM_ xs $ \(f, s1, s2) ->
+            putStrLn $ "  - " ++ lead prefix ++ f
+                        ++ "  [r1:" ++ s1 ++ " r2:" ++ s2 ++ "]"
     lead "" = ""
     lead w  = w ++ " "
 
@@ -284,9 +304,10 @@ showTotal v = do
 askReview
     :: [(FilePath, FilePath)]
     -> [(FileChange, Maybe SyncAction)] -> [(FileChange, Maybe SyncAction)]
+    -> [(FilePath, String, String)]
     -> IO Bool
-askReview mvs pairs1 pairs2 = do
-    let v = summaryView mvs pairs1 pairs2
+askReview mvs pairs1 pairs2 typeConflicts = do
+    let v = summaryView mvs pairs1 pairs2 typeConflicts
     prompt
     loop v
   where
