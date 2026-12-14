@@ -73,6 +73,7 @@ SUBCOMMANDS
 
          Option --dryrun: stop right before the confirmation, after printing
          the full action list; nothing is transferred, deleted or recorded.
+         The list is printed in one go: no pause between groups.
 
      diff <profile>
          Read-only preview: changes of the current directory relative to the
@@ -151,6 +152,11 @@ SYNC PROCEDURE
          peer drops the link, the real files it pointed to are out of scope, so
          they are not deleted.
 
+         When there is work the actions are listed group by group, exactly as in
+         step 6: each group is followed by its own count, then the run waits on
+         the same line for one key; Total comes last, y executes, any other key
+         aborts. Nothing is printed when the link structures already agree.
+
      [4/6] Reading states ...
          Both ends are scanned in parallel (each filtered by the now-identical
          ignore rules) and compared with their own baseline. The scan is
@@ -191,12 +197,24 @@ SYNC PROCEDURE
          to record-only, with the older end's mtime aligned to the newer one;
          different ones keep their original verdict.
 
+         Statistics in step 5 list only non-zero counts (all zero reads as
+         "no change" / "nothing") instead of printing all four states.
+
      [6/6] Sync and record files ...
-         Entered only when there is work. The final actions are listed before
-         the confirmation; only after confirming are they really transferred and
-         deleted, and the new baseline is written. If only unresolvable
-         conflicts remain, the confirmation is skipped.
-         Order: renames first, then transfers, deletions last.
+         Entered only when there is work. The final actions are listed group by
+         group in execution order (add / del / MV / ADD / DEL / conflicts),
+         skipping empty groups; each group is followed by its own count, then
+         the run waits on the same line for one key press (no Enter, not echoed).
+         The pause only happens when the local stdin is a terminal; pipes and
+         redirections (including --dryrun) run straight through. Ctrl-C aborts
+         the whole sync at any point. After the last group Total is printed
+         (non-zero items only), "Proceed? [y/N]" is asked once: y executes
+         immediately, any other key (Enter included) aborts.
+         Order: deletions first, then renames, transfers last. Deletions come
+         first because the shape of a path may have changed (a file on one end,
+         a directory of the same name on the other): until the old placeholder is
+         removed, a transfer would have to create that same-named directory and
+         hit EEXIST.
          If a local file that is about to be deleted and a file that is about
          to be received have the same size and the BLAKE3 check above says
          their contents match, the local file is simply renamed to the new

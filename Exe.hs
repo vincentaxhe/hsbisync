@@ -4,14 +4,13 @@ import Fail (fatal)
 import Control.Concurrent.Async (concurrently)
 import Control.Exception (ErrorCall, IOException, bracket, catch, displayException, try)
 import Control.Monad (filterM, forM, forM_, unless, when)
-import Data.Char (isSpace)
 import Data.Maybe (fromMaybe, isJust, listToMaybe)
 import qualified Data.Map as Map
 import qualified Data.Set as Set
 import System.Directory (canonicalizePath, createDirectoryIfMissing, doesFileExist)
 import System.FilePath ((</>))
 import System.IO
-    ( IOMode(ReadMode), hClose, hFileSize, hFlush, isEOF, openBinaryFile, stdout
+    ( IOMode(ReadMode), hClose, hFileSize, hFlush, openBinaryFile, stdout
     )
 import System.Posix.User (getEffectiveUserName)
 import qualified Data.Text as T (pack, unpack)
@@ -25,7 +24,7 @@ import Connect (destroyHelper, handshakeInfo, prepareRemotes, spawnHelper)
 import Ui
     ( showPrepare, changeName
     , showGroupFor, CandKind(..), showRmdirResults, showStats
-    , showActionResult, showSummary, askReview )
+    , showActionResult, showSummary, askProceed )
 import qualified LinkTable
 import State
     ( FileState(..), FileChange(..), StateKind(..)
@@ -386,7 +385,7 @@ syncFilePhases opts profile mTag mHost1 path1 mHost2 path2 = do
                 putStrLn "\n[6/6] Sync and record files ..."
                 let mvs = [ (nameToPath (rpOld p), nameToPath (rpNew p))
                           | p <- renames1 ++ renames2 ]
-                showSummary mvs pairs1''' pairs2''' typeConflictRows
+                showSummary (not (optDryRun opts)) mvs pairs1''' pairs2''' typeConflictRows
 
                 if optDryRun opts
                     then putStrLn "\nDry run: stopping before execution."
@@ -395,7 +394,7 @@ syncFilePhases opts profile mTag mHost1 path1 mHost2 path2 = do
                         -- → 不用确认，直接跑到底退出（用户 2026-09-23 定）。
                         yes <- if hasApplicableAction pairs1''' pairs2'''
                                   || not (null renames1) || not (null renames2)
-                                   then askReview mvs pairs1''' pairs2''' typeConflictRows
+                                   then askProceed "Proceed? [y/N] "
                                    else return True
                         if not yes
                             then putStrLn "Aborted."
@@ -599,17 +598,33 @@ detectRenames self other roots linkSet pairs
             delHashes = [ (n, fs, Map.lookup (nameToPath n) dh) | (n, fs) <- ds ]
         in go delHashes addMap []
 
+    -- 两个路径是否互相包含（一个是另一个的祖先）。这种配对无法用一次 rename
+    -- 完成，不论内容是否相同：
+    --   * 新名在旧名之下（@X@ -> @X/legacy.json@）：新名的父目录链末尾就是
+    --     旧名自己，旧名是文件时它不能同时当目录 → createDirectory 撞 EEXIST；
+    --   * 旧名在新名之下：rename 的目标父链里包含旧名自身，同理失败。
+    -- 实测就是一端把 @subagents.v1.json@（文件）改成了同名目录，另一端还是文件。
+    -- 这类组合不配对，回退成正常的 DEL + ADD。
+    nested a b =
+        (a <> B8.singleton '/') `B8.isPrefixOf` b ||
+        (b <> B8.singleton '/') `B8.isPrefixOf` a
+
     go [] _ acc = acc
     go ((n, _fs, mh) : rest) addMap acc = case mh of
         Nothing -> go rest addMap acc
         Just h ->
             let key = (h, linkOf n)
             in case Map.lookup key addMap of
-                Just ((an, afs) : more) ->
-                    let addMap' = if null more then Map.delete key addMap
-                                               else Map.insert key more addMap
-                    in go rest addMap'
-                          (RenamePlan n an (mode afs) (posixSecs (mtime afs)) : acc)
+                Just cands ->
+                    -- 取第一个不构成包含关系的候选；都冲突就这轮不配对。
+                    case break (\(an, _) -> not (nested n an)) cands of
+                        (_, []) -> go rest addMap acc
+                        (before, (an, afs) : after) ->
+                            let remaining = before ++ after
+                                addMap' = if null remaining then Map.delete key addMap
+                                                           else Map.insert key remaining addMap
+                            in go rest addMap'
+                                  (RenamePlan n an (mode afs) (posixSecs (mtime afs)) : acc)
                 _ -> go rest addMap acc
 
 -- | 在本端执行一次改名，成功后把两端基线都记上：旧名删除、新名新增。
@@ -683,21 +698,6 @@ setMtimeOnlySide (Rmt hh) relPath t = do
         Left err -> putStrLn $ "  WARNING: settime failed for " ++ relPath ++ ": " ++ err
         Right _  -> return ()
 
--- | 链接阶段的确认：读整行（回车确认），只有 y 才执行。
---   EOF 视为 No（管道输入不足时不会抛异常挂掉）。
-askYesNo :: String -> IO Bool
-askYesNo prompt = do
-    putStr prompt
-    hFlush stdout
-    eof <- isEOF
-    if eof
-        then return False
-        else do
-            line <- getLine
-            return (trim line == "y")
-  where
-    trim = reverse . dropWhile isSpace . reverse . dropWhile isSpace
-
 -- ============================================================================
 -- 链接同步阶段
 -- ============================================================================
@@ -755,7 +755,7 @@ syncLinkPhase opts profile mTag mHost1 path1 mHost2 path2 = do
     if not hasWork
         then return True
         else do
-            showSummary [] pairs1' pairs2' []
+            showSummary (not (optDryRun opts)) [] pairs1' pairs2' []
             if optDryRun opts
                 then do
                     putStrLn "\nDry run: stopping after symlink plan."
@@ -763,7 +763,7 @@ syncLinkPhase opts profile mTag mHost1 path1 mHost2 path2 = do
                 else if not (hasApplicableAction pairs1' pairs2')
                     then return False
                     else do
-                        yes <- askYesNo "\nApply symlink changes? [y/N] "
+                        yes <- askProceed "Apply symlink changes? [y/N] "
                         if not yes
                             then do
                                 putStrLn "Aborted (symlink phase)."
@@ -1030,15 +1030,21 @@ hasUnresolved pairs1 pairs2 = any unresolved (pairs1 ++ pairs2)
 
 -- | 执行一侧的所有操作（文件/链接阶段共用，动作按 kind 区分）。
 --
---   顺序固定为：**先“纯纪录”的动作**（只写状态、不动文件内容），**再改名，
---   再传输，最后删除** —— 纯纪录是双方内容已经一致、只补状态的事，先落地它，
+--   顺序固定为：**先“纯纪录”的动作**（只写状态、不动文件内容），**再删除，
+--   再改名，最后传输** —— 纯纪录是双方内容已经一致、只补状态的事，先落地它，
 --   确认环节里出现过的东西就不会因为后面的动作而变卦。
---   改名放在传输与删除之前：它替代的正是“删旧 + 传新”这一对。
---   删除排在最后（但**不跳过**）：传输先落地，删除最后执行；
---   这样中断点落在删除之前时，旧文件还在盘上，还有补救机会。
+--
+--   **删除必须排在传输与改名之前**（用户 2026-12-14 定）：同一路径的形态可能变了，
+--   “本端还留着一个旧文件、对端已经是同名目录下的内容”。不收掉旧占位，
+--   传输就要先建那个同名的目录，必然撞 @EEXIST@：
+--     实测：@subagents.v1.json@ 一端是文件（253 字节）、另一端已改成同名目录，
+--     旧名与 @subagents.v1.json/legacy.json@ 内容相同，于是判为改名；
+--     @rename@ 与建目录都因为旧文件占着那个名字而失败。
+--   早先“删除放最后、保留补救机会”的取舍因此不成立：那假定删除与传输作用于
+--   互不相干的路径，而这个前提在路径形态变化时不成立。
 --
 --   返回值 = **删除/链接动作真的落地了**；传输与改名失败会直接 'fatal'，
---   停在出错位置，不会带着错误继续执行（也就不会走到后面的删除）。
+--   停在出错位置，不会带着错误继续执行。
 --   链接阶段用它当闸门的一部分：只要有一个动作没落地，两端链接结构就仍不一致
 --   → 文件阶段不做（见 'syncLinkPhase' / 'runSync' 阶段 3）。
 --   没落地的动作**不写记录**：记录等于断言“这件事发生了”，写了会让基线撒谎、
@@ -1068,23 +1074,8 @@ execute kind mTag self other pairs renames selfLinks otherLinks = do
             putStrLn $ "  del " ++ relPath
             appendEnd kind self  mTag RecDelete relPath False
             appendEnd kind other mTag RecDelete relPath False
-    okRenames <- if null renames
-        then return True
-        else do
-            putStrLn $ "\nMV (" ++ show (length renames) ++ "):"
-            and <$> forM renames (renameEnd kind self other mTag)
-    okReceives <- if null receives
-        then return True
-        else do
-            putStrLn $ "\nReceiving then record (" ++ show (length receives) ++ ")..."
-            and <$> forM receives (\(relPath, name, srcMode, srcMtime) -> do
-                let transferKind =
-                        if kind == SKFile && Set.member name otherLinks
-                            then SKLink else kind
-                putStrLn $ "  " ++ kindVerb transferKind ++ " " ++ relPath
-                copyEndToEnd transferKind kind other self mTag relPath srcMode srcMtime)
-    -- 删除放在传输之后（不跳过）：顺序只是把删除推迟到最后，
-    -- 让传输与改名先落地；传输失败时删除仍按计划执行。
+    -- 删除先做：腾出被旧形态占着的名字（见函数头注释）。
+    -- 改名与接收命中的条目已被 'detectRenames' 从 pairs 里剔除，不会与这里重叠。
     okRemoves <-
         if null removes
             then return True
@@ -1103,6 +1094,21 @@ execute kind mTag self other pairs renames selfLinks otherLinks = do
                         -- 没删成 → **不写记录**：留原样，下一轮才会重新发现这个分歧
                         else return ()
                     return ok)
+    okRenames <- if null renames
+        then return True
+        else do
+            putStrLn $ "\nMV (" ++ show (length renames) ++ "):"
+            and <$> forM renames (renameEnd kind self other mTag)
+    okReceives <- if null receives
+        then return True
+        else do
+            putStrLn $ "\nReceiving then record (" ++ show (length receives) ++ ")..."
+            and <$> forM receives (\(relPath, name, srcMode, srcMtime) -> do
+                let transferKind =
+                        if kind == SKFile && Set.member name otherLinks
+                            then SKLink else kind
+                putStrLn $ "  " ++ kindVerb transferKind ++ " " ++ relPath
+                copyEndToEnd transferKind kind other self mTag relPath srcMode srcMtime)
     return (okRenames && okReceives && okRemoves)
 
 -- ============================================================================
