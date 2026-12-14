@@ -153,9 +153,10 @@ SYNC PROCEDURE
          they are not deleted.
 
          When there is work the actions are listed group by group, exactly as in
-         step 6: each group is followed by its own count, then the run waits on
-         the same line for one key; Total comes last, y executes, any other key
-         aborts. Nothing is printed when the link structures already agree.
+         step 6: each group is followed by its own count, the middle groups wait
+         on the same line for one key while the last group does not (it goes
+         straight to Total); Total comes last, y executes, any other key aborts.
+         Nothing is printed when the link structures already agree.
 
      [4/6] Reading states ...
          Both ends are scanned in parallel (each filtered by the now-identical
@@ -200,13 +201,14 @@ SYNC PROCEDURE
      [6/6] Sync and record files ...
          Entered only when there is work. The final actions are listed group by
          group in execution order (add / del / MV / ADD / DEL / conflicts),
-         skipping empty groups; each group is followed by its own count, then
-         the run waits on the same line for one key press (no Enter, not echoed).
-         The pause only happens when the local stdin is a terminal; pipes and
-         redirections (including --dryrun) run straight through. Ctrl-C aborts
-         the whole sync at any point. After the last group Total is printed
-         (non-zero items only), "Proceed? [y/N]" is asked once: y executes
-         immediately, any other key (Enter included) aborts.
+         skipping empty groups; each group is followed by its own count. After
+         the middle groups the run waits on the same line for one key press (no
+         Enter, not echoed); the last group does not pause and Total follows
+         directly. The pause only happens when the local stdin is a terminal;
+         pipes and redirections (including --dryrun) run straight through.
+         Ctrl-C aborts the whole sync at any point. After the last group Total
+         is printed (non-zero items only), "Proceed? [y/N]" is asked once: y
+         executes immediately, any other key (Enter included) aborts.
          Order: deletions first, then renames, transfers last. Deletions come
          first because the shape of a path may have changed (a file on one end,
          a directory of the same name on the other): until the old placeholder is

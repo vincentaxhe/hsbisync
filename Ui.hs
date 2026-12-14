@@ -210,7 +210,8 @@ groupEmpty c v = case c of
     _   -> True
 
 -- | 逐段展示全部动作：只列非空组，每组列完打印该组统计；@pausable@ 时
---   每组之后停下等一个键（用户 2026-12-14 定）。全部组看完后再打 Total。
+--   中间各组之后停下等一个键（用户 2026-12-14 定）；**最后一组之后不再停**，
+--   直接打 Total 并进入 y/N 确认（用户 2026-12-15 定）。
 --
 --   @--dryrun@ 传 @False@：它就是为了一次看完整张清单，不分段暂停
 --   （用户 2026-12-14 定）。
@@ -222,10 +223,13 @@ showSummary
     -> IO ()
 showSummary pausable mvs pairs1 pairs2 typeConflicts = do
     let v = summaryView mvs pairs1 pairs2 typeConflicts
-    forM_ summaryGroupOrder $ \c ->
-        unless (groupEmpty c v) $ do
+        go [] = return ()
+        go [c] = showSummaryPart c v   -- 最后一组：不暂停，直接到 Total/确认
+        go (c : cs) = do
             showSummaryPart c v
             when pausable pauseForReview
+            go cs
+    go (filter (\c -> not (groupEmpty c v)) summaryGroupOrder)
     showTotal v
 
 -- | 逐段查看时的停顿：任意按键继续，Ctrl-C 打断整个同步。
