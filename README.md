@@ -197,9 +197,6 @@ SYNC PROCEDURE
          to record-only, with the older end's mtime aligned to the newer one;
          different ones keep their original verdict.
 
-         Statistics in step 5 list only non-zero counts (all zero reads as
-         "no change" / "nothing") instead of printing all four states.
-
      [6/6] Sync and record files ...
          Entered only when there is work. The final actions are listed group by
          group in execution order (add / del / MV / ADD / DEL / conflicts),

@@ -150,33 +150,28 @@ showRmdirResults which rs = do
         putStrLn $ "\nWARNING: " ++ which ++ " could not remove empty directories:"
         forM_ bad $ \d -> putStrLn $ "  - " ++ d
 
--- | 第 5 步的初步统计：一端一行，**只列计数不为 0 的状态**（用户 2026-12-14 定）。
+-- | 第 5 步的初步统计：一端一行，四种状态都列（含 0）。
 --
 --   两端地址第 0 步已经列过（@root1 = …@ / @root2 = …@），这里不再重复，只写
 --   @root1@ / @root2@（用户 2026-09-22 要求）。
 --   统计内容是**每侧相对自己基线**的状态变化（'diffOneSide' 的直接结果），
 --   早于冲突消解与内容校验，所以叫"初步"。
 --   四种 = new / updated / unchanged / deleted；'None' 表示该侧从未有过该条目，
---   不属于它的"自身状态变化"，故不列。四种全 0 时写 @no change@。
+--   不属于它的"自身状态变化"，故不列。
 showStats :: String -> SideStats -> IO ()
-showStats which s =
-    let shown = [ show n ++ " " ++ lbl
-                | (n, lbl) <- [ (statNew s, "new")
-                              , (statUpdated s, "updated")
-                              , (statUnchanged s, "unchanged")
-                              , (statDeleted s, "deleted") ]
-                , n /= 0 ]
-    in putStrLn $ "  " ++ which ++ ": "
-        ++ (if null shown then "no change" else intercalate ", " shown)
+showStats which s = putStrLn $
+    "  " ++ which ++ ": new "       ++ show (statNew s)
+        ++ ", updated "   ++ show (statUpdated s)
+        ++ ", unchanged " ++ show (statUnchanged s)
+        ++ ", deleted "   ++ show (statDeleted s)
 
 -- | 第 5 步的**初步结果**：把两端算出来的动作按种类计数（紧跟在两端状态统计之后）。
 --
 --   种类就是 'SyncAction' 的 5 个构造子（无动作的 'Nothing' 不是种类，不计）：
 --   receive（要接收）/ delete（要删除）/ conflict（冲突，跳过）/
 --   record-add（已同步，只记 added）/ record-delete（两端已删，只记 deleted）。
---   两端**合并计数**，只列计数不为 0 的种类（用户 2026-12-14 定；全 0 写 @nothing@）。
---   计数按**名字去重**：一个真冲突在 pairs1 / pairs2 里各有一条（同一个文件），
---   它只算 1 个（与 'showSummary' 的 "N conflicts" 同口径）。
+--   两端**合并计数**、五种都列（含 0）。计数按**名字去重**：一个真冲突在 pairs1 /
+--   pairs2 里各有一条（同一个文件），它只算 1 个（与 'showSummary' 的 "N conflicts" 同口径）。
 --
 --   这是"初步"的：内容校验（接下来的 Extra content check）会把一部分
 --   receive / conflict 改成 record-add，所以这里的数字可能比第 6 步的摘要注意大。
@@ -192,13 +187,11 @@ showActionResult pairs1 pairs2 = do
         counts = Set.foldl' (\m (_, a) -> Map.insertWith (+) a (1 :: Int) m)
                             Map.empty uniq
         n a = Map.findWithDefault 0 a counts
-        shown = [ show (n a) ++ " " ++ lbl
-                | (a, lbl) <- [ (RecordAdd, "add"), (RecordDelete, "del")
-                              , (Remove, "DEL"), (Receive, "ADD")
-                              , (Unsolvable, "conflict") ]
-                , n a /= 0 ]
-    putStrLn $ "  result: "
-                 ++ (if null shown then "nothing" else intercalate ", " shown)
+    putStrLn $ "  result: " ++ show (n RecordAdd)      ++ " add"
+                 ++ ", "      ++ show (n RecordDelete)   ++ " del"
+                 ++ ", "      ++ show (n Remove)         ++ " DEL"
+                 ++ ", "      ++ show (n Receive)        ++ " ADD"
+                 ++ ", "      ++ show (n Unsolvable)     ++ " conflict"
 
 -- | 分组顺序 = 'Exe.execute' 的执行顺序（先记录、再删除、再改名、最后传输），
 --   冲突不执行，放最后。
