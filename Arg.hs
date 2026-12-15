@@ -2,7 +2,7 @@ module Arg where
 
 import Control.Exception (IOException, try)
 import Control.Monad (unless, when)
-import Data.List (stripPrefix)
+import Data.List (isPrefixOf, stripPrefix)
 import System.Directory
     ( canonicalizePath, createDirectoryIfMissing, doesDirectoryExist, doesFileExist
     , getHomeDirectory
@@ -32,13 +32,47 @@ rootLabel (Remote host path) = host ++ ":" ++ path
 --   "/path"          → Local "/path"
 --   "host:/path"     → Remote "host" "/path"
 --   "user@host:/path" → Remote "user@host" "/path"
---
---   只支持正常的 host:path（IPv6 不做特殊处理，如需支持请用 hostname 或 ssh 配置别名）。
+--   "[2001:db8::1]:/path" / "user@[2001:db8::1]:/path" → Remote …
+--   IPv6 地址必须写在方括号里（与 scp/rsync 的写法一致）。
 parseRoot :: String -> Root
 parseRoot s =
-    case break (== ':') s of
-        (h, ':' : p) | not (null h) && '/' `notElem` h -> Remote h p
-        _ -> Local s
+    case splitBracketed of
+        Just (h, p) -> Remote h p
+        Nothing ->
+            case break (== ':') s of
+                (h, ':' : p) | not (null h) && '/' `notElem` h -> Remote h p
+                _ -> Local s
+  where
+    -- 带方括号的 host：唯一识别方式是第一个 '@' 后面紧跟 '['。
+    splitBracketed =
+        case break (== '@') s of
+            (userPart, '@' : '[' : rest) -> bracketed (userPart ++ "@[") rest
+            _ -> Nothing
+
+    bracketed prefix rest =
+        case break (== ']') rest of
+            (inside, ']' : ':' : p)
+                | not (null inside) && ']' `notElem` inside ->
+                    Just (prefix ++ inside ++ "]", p)
+            _ -> Nothing
+
+-- | 对地址做“去 []”操作：只当第一个 '@' 后面紧跟 '[' 时才去掉那一对括号；
+--   其它情况原样返回（不猜 IPv6 语法、不会误改）。
+--   @user@[2001:db8::1]@ → @user@2001:db8::1@。
+sshHost :: String -> String
+sshHost h =
+    case break (== '@') h of
+        (userPart, '@' : '[' : rest) ->
+            case break (== ']') rest of
+                (inside, ']' : after) -> userPart ++ "@" ++ inside ++ after
+                _ -> h
+        _ -> h
+
+-- | 写进地址里的主机名：IPv6 地址加方括号（不含方括号的才加）。
+bracketHost :: String -> String
+bracketHost h
+    | ':' `elem` h && not ("[" `isPrefixOf` h) = "[" ++ h ++ "]"
+    | otherwise = h
 
 -- | 本机路径 → 写进对端地址里的形式
 --
@@ -71,7 +105,7 @@ formatOwnPath p = do
 checkRoot :: Root -> IO Bool
 checkRoot (Local path)       = doesDirectoryExist path
 checkRoot (Remote host path) = do
-    (code, _, _) <- readProcessWithExitCode "ssh" [host, "test", "-d", path] ""
+    (code, _, _) <- readProcessWithExitCode "ssh" [sshHost host, "test", "-d", path] ""
     return (code == ExitSuccess)
 
 -- | 确保同步根目录存在；不存在则创建**一层**空目录。
@@ -105,12 +139,12 @@ ensureRoot (Local path) = do
                 Right () -> return True
 ensureRoot (Remote host path) = do
     let label = host ++ ":" ++ path
-    (code, _, _) <- readProcessWithExitCode "ssh" [host, "test", "-d", path] ""
+    (code, _, _) <- readProcessWithExitCode "ssh" [sshHost host, "test", "-d", path] ""
     if code == ExitSuccess
         then return False
         else do
             -- 不加 -p：只创建目标地址这一层
-            (code', _, err) <- readProcessWithExitCode "ssh" [host, "mkdir", path] ""
+            (code', _, err) <- readProcessWithExitCode "ssh" [sshHost host, "mkdir", path] ""
             when (code' /= ExitSuccess) $
                 die $ label ++ ": cannot create remote directory: " ++ err
                    ++ "  (only one level is created: the parent directory must exist)"

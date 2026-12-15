@@ -2,8 +2,8 @@ module Main where
 
 import Control.Concurrent (myThreadId)
 import Control.Exception
-    ( IOException, SomeException, AsyncException(..)
-    , catch, fromException, mask_, throwIO, throwTo, try
+    ( ErrorCall, IOException, SomeException, AsyncException(..)
+    , bracket, catch, displayException, fromException, mask_, throwIO, throwTo, try
     )
 import Control.Monad (filterM, forM_, unless, when)
 import System.Directory
@@ -30,7 +30,10 @@ import Data.Time.LocalTime (getCurrentTimeZone, utcToLocalTime)
 
 import GHC.IO.Encoding (setFileSystemEncoding, setLocaleEncoding, utf8)
 
-import Arg (Root(..), parseRoot, parseSyncThree)
+import Arg (Root(..), checkRoot, parseRoot, parseSyncThree)
+import Connect (destroyHelper, spawnHelper)
+import Write (call, readRepoLines)
+import qualified Msg
 import Exe
     ( RootSource(..)
     , Opts(..), runSync
@@ -249,11 +252,66 @@ syncFromRepo opts profile = do
            ++ "Create it manually with the peer address, e.g.:"
            ++ "\n  echo 'user@host:/path' > .bisync/" ++ profile ++ "/repo"
 
+    localLines <- readRepoLines repoFile
+    when (null localLines) $
+        die $ ".bisync/" ++ profile ++ "/repo has no address lines"
+
     printBanner                                        -- 前提全过 → 进入同步流程
-    peer <- filter (not . (`elem` "\n\r")) <$> readFile repoFile
+    (root2, _) <- pickRepoPair profile localLines
     let root1 = Local cwd          -- 当前目录，必然存在
-        root2 = parseRoot peer
     runSync opts RootsFromRepo profile root1 root2
+
+-- | 免参同步：从本地 repo 的**最后一行**开始逐对尝试连通（计数展示尝试第[1/n]个地址）；
+--   连上后读取对端 repo 的倒数第同样序号那一行，取不到才报错退出；本行连不上就回退到上一行。
+pickRepoPair :: String -> [String] -> IO (Root, [String])
+pickRepoPair profile localLines = go (reverse localLines)
+  where
+    n = length localLines
+
+    go [] = die "no reachable address in repo"
+    go (line : rest) = do
+        let attempt = n - length rest
+        putStrLn $ "  trying address [" ++ show attempt ++ "/" ++ show n ++ "]: " ++ line
+        case parseRoot line of
+            Local _ -> do
+                putStrLn "    not a remote address; trying previous"
+                go rest
+            Remote host path -> do
+                ok <- checkRoot (Remote host path)
+                if not ok
+                    then do
+                        putStrLn "    not reachable; trying previous"
+                        go rest
+                    else do
+                        r <- tryAttempt (fetchRemoteRepo host path profile)
+                        case r of
+                            Left e -> do
+                                putStrLn ("    failed: " ++ e ++ "; trying previous")
+                                go rest
+                            Right remoteLines ->
+                                let rs = reverse remoteLines
+                                in if length rs >= attempt
+                                     then return (Remote host path, [rs !! (attempt - 1)])
+                                     else die $ "remote repo has no line at position ["
+                                           ++ show attempt ++ "/" ++ show n ++ "] (remote has "
+                                           ++ show (length remoteLines) ++ " line(s))"
+
+    fetchRemoteRepo host path prof =
+        bracket (spawnHelper host path prof) destroyHelper $ \hh -> do
+            r <- call hh (Msg.cmd "getrepo" [])
+            case r of
+                Left e -> error e
+                Right v -> case Msg.fieldStrs "lines" v of
+                    Just ls -> return ls
+                    Nothing -> error "getrepo: missing \"lines\""
+
+    tryAttempt :: IO a -> IO (Either String a)
+    tryAttempt act = (Right <$> act) `catch` leftIO `catch` leftCall
+      where
+        leftIO :: IOException -> IO (Either String a)
+        leftIO e = return (Left (show e))
+        leftCall :: ErrorCall -> IO (Either String a)
+        leftCall = return . Left . displayException
 
 -- | 检查 @.bisync/\<profile\>@ 目录存在，返回该目录；不存在就报错退出。
 --
@@ -497,18 +555,17 @@ showRepoIgnore bisyncDir = do
         then putStrLn "    -"
         else forM_ ignoreLines $ \l -> putStrLn $ "    " ++ l
 
--- | 显示单个 profile 的 repo
+-- | 显示单个 profile 的 repo（多行历史地址，每行一个）
 showProfile :: FilePath -> String -> IO ()
 showProfile bisyncDir name = do
     let repoFile = bisyncDir </> name </> "repo"
-    hasRepo <- doesFileExist repoFile
-    peerText <- if hasRepo
-        then do
-            peer <- filter (not . (`elem` "\n\r")) <$> readFile repoFile
-            return $ "repo: " ++ peer
-        else return "repo: -"
+    ls <- readRepoLines repoFile
     putStrLn $ "  " ++ name
-    putStrLn $ "    " ++ peerText
+    case ls of
+        [] -> putStrLn "    repo: -"
+        _  -> do
+            putStrLn "    repo:"
+            forM_ ls $ \l -> putStrLn $ "      " ++ l
 
 -- | 文件名是否以 '.' 开头
 isHidden :: FilePath -> Bool

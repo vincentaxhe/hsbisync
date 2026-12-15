@@ -1416,24 +1416,13 @@ persistRepo profile r1 r2 =
     remoteAddr (Remote h p) = h ++ ":" ++ p
     remoteAddr (Local _)    = ""
 
--- | 把对端地址写进某个本地仓库：**只在内容真会变时**才写，返回写进去的地址。
---
---   第 1 步（sync prepare）的约定：只报有实际变化的动作 —— 所以先看一眼现有 repo，
---   已经是这个地址就什么都不做（返回 'Nothing'，'showPrepare' 也就不提这一行）。
+-- | 把对端地址追加到某个本地仓库的 repo（不去重：重复地址也追加，
+--   这样两端 repo 行数总是相等），返回追加进去的地址。
 writeRepo :: String -> FilePath -> String -> IO (Maybe String)
 writeRepo profile localPath addr = do
     let fp = localPath </> ".bisync" </> profile </> "repo"
-        want = B8.pack addr
-    same <- do
-        e <- doesFileExist fp
-        if not e
-            then return False
-            else (== want) . B8.strip <$> BS.readFile fp
-    if same
-        then return Nothing
-        else do
-            writeRepoFile fp addr
-            return (Just addr)
+    writeRepoFile fp addr
+    return (Just addr)
 
 -- ============================================================================
 -- repo 记录：让远端也写下"本机（登录方）地址"
@@ -1452,8 +1441,8 @@ writeRepo profile localPath addr = do
 --   这样远端也具备 repo，在远端直接 `hsbisync sync <profile>` 即可反向免参同步。
 --   repo 只是"下次免参同步"的缓存，所以任何失败都只提示、不中断同步。
 --
---   成功且内容真的变了才返回 @Just 地址@；没变（helper 回 unchanged）或没写成
---   都返回 'Nothing' —— 打印由 'showPrepare' 统一做（只报有实际变化的动作）。
+--   每次调用都在远端 repo 末尾追加一行（不去重）。repo 失败只提示、不中断同步。
+--   成功返回 @Just 地址@（供 'showPrepare' 统一显示）。
 recordRemoteRepo :: String -> FilePath -> String -> FilePath -> IO (Maybe String)
 recordRemoteRepo host remotePath profile ownPath = do
     r <- tryOurErrors $
@@ -1469,18 +1458,11 @@ recordRemoteRepo host remotePath profile ownPath = do
             | Just True <- Msg.asBool =<< Msg.field "noclient" v ->
                 note "not written: cannot tell which address the peer sees us as (SSH_CONNECTION unset)"
             | Just addr <- Msg.fieldStr "addr" v ->
-                -- 远端 repo 内容没变时 helper 会回 unchanged：没写 → 不报（第 1 步只报有变化的动作）
-                if isUnchanged v
-                    then return Nothing
-                    else return (Just addr)
+                return (Just addr)
             | otherwise -> note "not written: unexpected response"
   where
     -- 失败/无法判定都只是提示（repo 只是缓存）：打完继续，这一端就没写得成的 repo
     note msg = putStrLn ("  NOTE: " ++ host ++ ": repo " ++ msg) >> return Nothing
-
-    isUnchanged v = case Msg.asBool =<< Msg.field "unchanged" v of
-        Just True -> True
-        _         -> False
 
 -- | 只捕获"我们自己的"失败（IO 异常 + 我们 error 出来的 ErrorCall），
 --   不吞 Ctrl-C 之类的异步异常。Left 是可读的失败原因。

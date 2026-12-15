@@ -21,7 +21,7 @@ module Msg
     , encode, encodeLine, decode, decodeStrict
     , int, str, bytes, arr, obj, cmd, raw
     , intBuilder, strBuilder
-    , field, fieldInt, fieldStr, fieldBools, fieldStrPairs, asInt, asStr, asArr, asBool
+    , field, fieldInt, fieldStr, fieldStrs, fieldBools, fieldStrPairs, asInt, asStr, asArr, asBool
     ) where
 
 import Data.Bits ((.&.), shiftR)
@@ -108,6 +108,13 @@ fieldInt k v = field k v >>= asInt
 -- | 字符串字段（UTF-8 宽容解码；用于 cmd/kind/error/路径这类小字符串）
 fieldStr :: String -> Value -> Maybe String
 fieldStr k v = field k v >>= asStr >>= Just . T.unpack . T.decodeUtf8With TEE.lenientDecode
+
+-- | 字符串数组字段（例如 getrepo 响应的 "lines"）；形状不对返回 Nothing。
+fieldStrs :: String -> Value -> Maybe [String]
+fieldStrs k v = case field k v of
+    Just (JArr xs) -> Just [ T.unpack (T.decodeUtf8With TEE.lenientDecode s)
+                           | Just s <- map asStr xs ]
+    _              -> Nothing
 
 -- | 「路径 → 布尔」的**有序**列表字段：@[{"相对路径":true}, …]@
 --   （例如 state 响应里的 @rmdir@）。

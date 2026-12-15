@@ -4,6 +4,7 @@ import Fail (fatal)
 import Control.Exception (IOException, bracket, catch, mask, onException, try)
 import Control.Monad (when)
 import Data.Bits (shiftR, (.&.))
+import Data.Char (isSpace)
 import Data.Word (Word8)
 import Foreign.C.Types (CSize(..))
 import Foreign.Marshal.Alloc (allocaBytes)
@@ -251,16 +252,31 @@ call hh req = sendMsg hh req >> readMsg hh
 -- repo 文件
 -- ============================================================================
 
--- | 覆盖写入 .bisync/\<profile\>/repo（地址写成一行 + 换行）
+-- | 往 .bisync/\<profile\>/repo 追加一行地址（每次同步都追加，不去重）。
 --
---   显式给出双端地址的 sync 是“权威输入”：直接覆盖，不与旧内容比较
---   （旧内容可能来自上一次同步或手工编辑，不参与决策）。
+--   repo 是一个地址历史：每次显式同步在两端各追加一行，免参 sync 时从
+--   最后一行开始尝试。
 --
 --   repo 是我们自己的数据文件，按“字节 + 显式 UTF-8”处理，不依赖进程 locale。
 writeRepoFile :: FilePath -> String -> IO ()
 writeRepoFile fp content = do
     createDirectoryIfMissing True (takeDirectory fp)
-    BS.writeFile fp (T.encodeUtf8 (T.pack (content ++ "\n")))
+    BS.appendFile fp (T.encodeUtf8 (T.pack (content ++ "\n")))
+
+-- | 把 repo 文件文本切成非空地址行（去掉每行首尾空白）。
+repoLinesFromText :: String -> [String]
+repoLinesFromText raw =
+    [ l | l0 <- lines raw, let l = trim l0, not (null l) ]
+  where
+    trim = dropWhile isSpace . reverse . dropWhile isSpace . reverse
+
+-- | 读 repo 文件的非空行（去掉每行首尾空白）；文件不存在返回空表。
+readRepoLines :: FilePath -> IO [String]
+readRepoLines fp = do
+    e <- doesFileExist fp
+    if not e
+        then return []
+        else repoLinesFromText <$> readFile fp
 
 -- ============================================================================
 -- 文件写入（统一入口：原子写入 + 属性 + 哈希）

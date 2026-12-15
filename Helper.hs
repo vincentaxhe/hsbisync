@@ -30,11 +30,12 @@ import State
     )
 import Write
     ( writeLinkVerified, readLinkContent
-    , removeLinkSafe, removeFileSafe, writeRepoFile, setMtimeOnly, renameFileVerified
+    , removeLinkSafe, removeFileSafe, writeRepoFile, readRepoLines, setMtimeOnly, renameFileVerified
     , hGetExactly, hashBytes, hashFile
     , copyExactlyHash, padZeros, openTargetTemp, commitReceived, removeQuietly
     )
 import qualified Msg
+import Arg (bracketHost)
 import qualified LinkTable
 import qualified Data.Map as Map
 import qualified Data.Text as T (pack, unpack)
@@ -125,6 +126,7 @@ commandLoop root mTag = go
         "state"     -> cmdState     root kind
         "last"      -> cmdLast      root mTag kind
         "getignore" -> cmdGetIgnore root
+        "getrepo"   -> cmdGetRepo   root mTag
         "putrepo"   -> cmdPutRepo   root mTag req
         "jail"      -> cmdJail      root
         "unjail"    -> cmdUnjail    root
@@ -488,7 +490,8 @@ cmdGetIgnore root = do
 
 -- | @{"cmd":"putrepo","user":<登录方用户名>,"path":<登录方路径>}@
 --   让**远端**也拥有 repo 文件，这样远端以后直接 `hsbisync sync <profile>`
---   就能免参反向同步。
+--   就能免参反向同步。每次调用都在 repo 末尾**追加一行**（不去重：重复地址也追加，
+--   这样两端行数总是相等的）。
 --
 --     user = 登录方（主控端）本机登录用户名，反向 ssh 时要用这个名字
 --     path = 登录方同步根路径；家目录之下是相对路径（不带 ~），否则绝对路径
@@ -500,8 +503,7 @@ cmdGetIgnore root = do
 --   因此 host 部分由本端补上，主控端只提供用户名与路径。
 --   取不到（非 ssh 场景，如本地测试用的假 ssh）就不写。
 --
---   响应：{"addr":…} 或 {"addr":…,"unchanged":true}（已经是这个地址，主控端就不打印）
---         或 {"noclient":true}（取不到登录方地址，只提示）
+--   响应：{"addr":…} 或 {"noclient":true}（取不到登录方地址，只提示）
 cmdPutRepo :: FilePath -> Maybe String -> Msg.Value -> IO ()
 cmdPutRepo root mTag req =
     case (Msg.fieldStr "user" req, Msg.fieldStr "path" req) of
@@ -511,23 +513,19 @@ cmdPutRepo root mTag req =
                 Nothing -> replyOk [("noclient", Msg.JBool True)]
                 Just ip -> do
                     let repoFile = root </> ".bisync" </> fromMaybe "" mTag </> "repo"
-                        addr     = user ++ "@" ++ ip ++ ":" ++ path
-                    same <- repoAlready repoFile addr
-                    if same
-                        then -- 内容没变：不写、也不让主控端打印（第 1 步只报有变化的动作）
-                            replyOk [("addr", Msg.str addr), ("unchanged", Msg.JBool True)]
-                        else do
-                            writeRepoFile repoFile addr
-                            replyOk [("addr", Msg.str addr)]
+                        addr     = user ++ "@" ++ bracketHost ip ++ ":" ++ path
+                    writeRepoFile repoFile addr
+                    replyOk [("addr", Msg.str addr)]
         _ -> replyErr "putrepo: missing user/path"
 
--- | 现有 repo 文件是否已经是这个地址（比字节，忽略首尾空白/换行）
-repoAlready :: FilePath -> String -> IO Bool
-repoAlready fp addr = do
-    e <- doesFileExist fp
-    if not e
-        then return False
-        else (== B8.pack addr) . B8.strip <$> BS.readFile fp
+-- | @{"cmd":"getrepo"}@ → @{"lines":["user@host:path", …]}@
+--   返回该端 @.bisync/<profile>/repo@ 的非空行（已去掉每行首尾空白），
+--   供免参同步比较两端行数。文件不存在返回空数组。
+cmdGetRepo :: FilePath -> Maybe String -> IO ()
+cmdGetRepo root mTag = do
+    let repoFile = root </> ".bisync" </> fromMaybe "" mTag </> "repo"
+    ls <- readRepoLines repoFile
+    replyOk [("lines", Msg.arr (map Msg.str ls))]
 
 -- ============================================================================
 -- JAIL — 主控端 --jail 指向远端时，只保证表存在（空表）

@@ -25,7 +25,7 @@ import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as B8
 import qualified Data.Map as Map
 
-import Arg (Root(..), die)
+import Arg (Root(..), die, sshHost)
 import Write (HelperHandle(..), sendMsg)
 import qualified Msg
 
@@ -45,7 +45,7 @@ import qualified Msg
 --   输出总在最后。答不出绝对路径（没装，或答的是 alias/function/内建）→ Left。
 remoteExeLookup :: String -> IO (Either String FilePath)
 remoteExeLookup host = do
-    (code, out, err) <- readProcessWithExitCode "ssh" [host, remoteCmd] ""
+    (code, out, err) <- readProcessWithExitCode "ssh" [sshHost host, remoteCmd] ""
     let answer = lastNonEmpty (lines out)
     return $
         if code == ExitSuccess && isAbsolute answer
@@ -171,7 +171,7 @@ spawnHelper host path profileName = do
     exe <- remoteHelperPath host
     let helperArgs = ["--helper", "--passcode=dontrunyourself", "--root=" ++ path]
                      ++ (if null profileName then [] else ["--tag=" ++ profileName])
-        cmdArgs = (proc "ssh" [host, remoteHelperCommand exe helperArgs])
+        cmdArgs = (proc "ssh" [sshHost host, remoteHelperCommand exe helperArgs])
             { std_in  = CreatePipe, std_out = CreatePipe, std_err = Inherit }
     (Just hin, Just hout, _, _) <- createProcess cmdArgs
     -- 协议是字节流（JSON 行 + 裸载荷）：句柄全程二进制，不过文本编码层

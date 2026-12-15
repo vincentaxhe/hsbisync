@@ -92,6 +92,8 @@ ROOTS
      Two forms of root address:
          /local/path
          [user@]host:/remote/path
+     IPv6 hosts are written in brackets:
+         [user@][2001:db8::1]:/remote/path
 
 JAIL REPOSITORIES
      A jail end keeps symlinks only in .bisync/link_table.json and creates none
@@ -237,8 +239,10 @@ SYNC PROCEDURE
 
 FILES
      .bisync/<profile>/repo
-         One line with the peer address. Written automatically by
-         sync <profile> <root1> <root2>.
+         Address history of the peer, one per line. Appended on both ends by
+         sync <profile> <root1> <root2> (no dedup). The argument-less form
+         tries lines from the last one backwards; it exits if the two ends
+         have different line counts.
 
      .bisync/ignore
          The ignore rules, gitignore syntax. Repo-wide (every profile shares
