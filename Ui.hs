@@ -17,6 +17,7 @@ module Ui
     , showActionResult
     , showSummary
     , askProceed
+    , pauseForReview
     ) where
 
 import Control.Exception (IOException, bracket, catch, try)
@@ -116,15 +117,14 @@ changeFS fc = case fc of
     Del fs _ _      -> fs
     Conflict fs _ _ -> fs
 
--- | 把校验结果按“本来是冲突”/“本来要传”分两组打印（一致的那些）
+-- | 把校验结果按“本来是冲突”/“本来要传”分两组输出**个数**（不列文件名，
+--   用户 2026-12-15 定）。检查跑过就两行都输出，为 0 也显示。
 showGroupFor :: [FilePath] -> [(FilePath, CandKind)] -> IO ()
-showGroupFor same confirmed = do
-    let showGroup lbl ns = unless (null ns) $ do
-            putStrLn $ "  " ++ lbl ++ ":"
-            forM_ ns $ \n -> putStrLn $ "  - " ++ n
-    unless (null same) $ do
-        showGroup "Not real conflict" [ n | (n, CandConflict) <- confirmed ]
-        showGroup "No need transfer" [ n | (n, CandTransfer) <- confirmed ]
+showGroupFor _same confirmed = do
+    putStrLn $ "  Not real conflict: "
+        ++ show (length [ () | (_, CandConflict) <- confirmed ])
+    putStrLn $ "  No need transfer: "
+        ++ show (length [ () | (_, CandTransfer) <- confirmed ])
 
 -- | 校验钩子里候选的来源：本来就报冲突的 / 本来要传输的
 --   （用来把"校验后一致"的文件分成两组显示：will not conflict / will not transfer）
@@ -176,9 +176,13 @@ showStats which s = putStrLn $
 --   这是"初步"的：内容校验（接下来的 Extra content check）会把一部分
 --   receive / conflict 改成 record-add，所以这里的数字可能比第 6 步的摘要注意大。
 --   恒定打印（全 0 也打），位置在两端状态统计之后、`Nothing to do.` / 内容校验之前。
+--
+--   参数 @Maybe Int@：@Nothing@ = 检查前的初步结果（仍按旧版五种）；
+--   @Just n@ = 检查后的最终动作统计（含 MV，为 0 也列；顺序 del / add / MV / DEL / ADD / conflict）。
 showActionResult
-    :: [(FileChange, Maybe SyncAction)] -> [(FileChange, Maybe SyncAction)] -> IO ()
-showActionResult pairs1 pairs2 = do
+    :: Maybe Int
+    -> [(FileChange, Maybe SyncAction)] -> [(FileChange, Maybe SyncAction)] -> IO ()
+showActionResult mMVs pairs1 pairs2 = do
     -- 一次建集、一次分桶。旧写法对 entries 做 5 次 dedup（每次一个 200 万
     -- 元素的 String Set），光是这一步就要几分钟，而它发生在 showStats 之后
     -- ——用户看到的就是"统计已经打出来了却还卡着"。
@@ -187,16 +191,25 @@ showActionResult pairs1 pairs2 = do
         counts = Set.foldl' (\m (_, a) -> Map.insertWith (+) a (1 :: Int) m)
                             Map.empty uniq
         n a = Map.findWithDefault 0 a counts
-    putStrLn $ "  result: " ++ show (n RecordAdd)      ++ " add"
-                 ++ ", "      ++ show (n RecordDelete)   ++ " del"
-                 ++ ", "      ++ show (n Remove)         ++ " DEL"
-                 ++ ", "      ++ show (n Receive)        ++ " ADD"
-                 ++ ", "      ++ show (n Unsolvable)     ++ " conflict"
+    case mMVs of
+        Nothing ->
+            putStrLn $ "  result: " ++ show (n RecordAdd)      ++ " add"
+                         ++ ", "      ++ show (n RecordDelete)   ++ " del"
+                         ++ ", "      ++ show (n Remove)         ++ " DEL"
+                         ++ ", "      ++ show (n Receive)        ++ " ADD"
+                         ++ ", "      ++ show (n Unsolvable)     ++ " conflict"
+        Just nMVs ->
+            putStrLn $ "  result: " ++ show (n RecordDelete)   ++ " del"
+                         ++ ", "      ++ show (n RecordAdd)      ++ " add"
+                         ++ ", "      ++ show nMVs               ++ " MV"
+                         ++ ", "      ++ show (n Remove)         ++ " DEL"
+                         ++ ", "      ++ show (n Receive)        ++ " ADD"
+                         ++ ", "      ++ show (n Unsolvable)     ++ " conflict"
 
--- | 分组顺序 = 'Exe.execute' 的执行顺序（先记录、再删除、再改名、最后传输），
+-- | 分组顺序 = 'Exe.execute' 的执行顺序（del、add、MV、DEL、ADD），
 --   冲突不执行，放最后。
 summaryGroupOrder :: String
-summaryGroupOrder = "adDMAc"
+summaryGroupOrder = "daMDAc"
 
 -- | 某一组是不是空的（空组不展示、不暂停：用户 2026-12-14 定）。
 groupEmpty :: Char -> SummaryView -> Bool
@@ -241,7 +254,7 @@ pauseForReview :: IO ()
 pauseForReview = do
     tty <- queryTerminal stdInput
     when tty $ do
-        putStr "  press any key to continue (Ctrl-C to stop) ..."
+        putStr "  ..."
         hFlush stdout
         _ <- readKey
         putStrLn ""
@@ -396,8 +409,8 @@ showTotal v = do
         nConf = length (svConf v)
         total = nAdd + nDel + nMV + nADD + nDEL
         shown = [ show n ++ " " ++ lbl
-                | (n, lbl) <- [ (nAdd, "add"), (nDel, "del"), (nMV, "MV")
-                              , (nADD, "ADD"), (nDEL, "DEL") ]
+                | (n, lbl) <- [ (nDel, "del"), (nAdd, "add"), (nMV, "MV")
+                              , (nDEL, "DEL"), (nADD, "ADD") ]
                 , n /= 0 ]
     putStrLn $ "\nTotal: " ++ show total ++ " operations"
                  ++ (if null shown then " (nothing to execute)"

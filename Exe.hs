@@ -24,7 +24,7 @@ import Connect (destroyHelper, handshakeInfo, prepareRemotes, spawnHelper)
 import Ui
     ( showPrepare, changeName
     , showGroupFor, CandKind(..), showRmdirResults, showStats
-    , showActionResult, showSummary, askProceed )
+    , showActionResult, showSummary, askProceed, pauseForReview )
 import qualified LinkTable
 import State
     ( FileState(..), FileChange(..), StateKind(..)
@@ -358,7 +358,7 @@ syncFilePhases opts profile mTag mHost1 path1 mHost2 path2 = do
 
     -- 初步结果：两端动作合并、按种类计数（同样是**内容校验之前**的口径）。
     -- **恒定打印**（用户 2026-09-22）：就算五种全是 0，这一行也要在。
-    showActionResult pairs1' pairs2'
+    showActionResult Nothing pairs1' pairs2'
 
     let hasWork = any (isJust . snd) pairs1' || any (isJust . snd) pairs2'
                     -- 只有结构型冲突时也要进第 6 步：它们要出现在 Conflicts 组里。
@@ -373,13 +373,26 @@ syncFilePhases opts profile mTag mHost1 path1 mHost2 path2 = do
                 let links1Set = Set.fromList links1
                     links2Set = Set.fromList links2
                     linkSetAll = links1Set `Set.union` links2Set
-                (pairs1'', pairs2'') <- verifySameSizeCandidates idx1 idx2 side1 side2 linkSetAll pairs1' pairs2'
+                (pairs1'', pairs2'', _ranContent) <- verifySameSizeCandidates idx1 idx2 side1 side2 linkSetAll pairs1' pairs2'
 
                 -- 重命名检测：放在内容校验之后 —— 上一步已经消掉了“内容其实相同”
                 -- 的假传输；这里再对“本端要删的旧名 vs 要收的新名”做同样的
                 -- BLAKE3 比较，命中就只改名、不搬字节。无状态，不碰基线。
-                (renames1, pairs1''') <- detectRenames side1 side2 roots1 linkSetAll pairs1''
-                (renames2, pairs2''') <- detectRenames side2 side1 roots2 linkSetAll pairs2''
+                -- 只输出命中个数（不列文件名）。
+                (renames1, pairs1''', ran1) <- detectRenames side1 side2 roots1 linkSetAll pairs1''
+                (renames2, pairs2''', ran2) <- detectRenames side2 side1 roots2 linkSetAll pairs2''
+                let ranRename = ran1 || ran2
+                    nRenames  = length renames1 + length renames2
+                putStrLn "\n  Extra rename check ..."
+                if ranRename
+                    then putStrLn $ "  MV: " ++ show nRenames
+                    else putStrLn "  MV: not needed"
+                hFlush stdout
+                -- 检查完之后再打一次最终动作统计（含 MV，0 也列），
+                -- 然后停一下等任意键，再进入 [6/6] 的展示与执行；--dryrun 不分段。
+                putStrLn ""
+                showActionResult (Just nRenames) pairs1''' pairs2'''
+                when (not (optDryRun opts)) pauseForReview
 
                 -- 阶段 6：列出最终动作、确认、执行（真正的传输与记录）
                 putStrLn "\n[6/6] Sync and record files ..."
@@ -443,7 +456,7 @@ verifySameSizeCandidates
     -> Set.Set BS.ByteString                      -- ^ 深层链接（文件阶段记录为条目的链接）
     -> [(FileChange, Maybe SyncAction)]          -- ^ pairs1
     -> [(FileChange, Maybe SyncAction)]          -- ^ pairs2
-    -> IO ([(FileChange, Maybe SyncAction)], [(FileChange, Maybe SyncAction)])
+    -> IO ([(FileChange, Maybe SyncAction)], [(FileChange, Maybe SyncAction)], Bool)
 verifySameSizeCandidates idx1 idx2 side1 side2 linkSet pairs1 pairs2 = do
     -- 两端合并只看一次：旧写法把 @pairs1 ++ pairs2@ 在下面拼了三遍，
     -- 每次都要把 400 万条的 spine 重走一遍。
@@ -458,7 +471,7 @@ verifySameSizeCandidates idx1 idx2 side1 side2 linkSet pairs1 pairs2 = do
         sized = [ (n, if Set.member n conflictNames then CandConflict else CandTransfer)
                 | n <- names, sameSize n, not (Set.member n linkSet) ]
     if null sized
-        then return (pairs1, pairs2)
+        then return (pairs1, pairs2, False)
         else do
             -- 额外内容校验：两端 size 相同的逐个安静校对（一致的同时把属性对齐），
             -- 再把**确实一致**的按来时路分类列出——它们既不是真冲突、也不需要传输。
@@ -475,7 +488,7 @@ verifySameSizeCandidates idx1 idx2 side1 side2 linkSet pairs1 pairs2 = do
             let sameNames = map fst confirmed    -- 名字（ByteString），用于标记与集合
             showGroupFor (map nameToPath sameNames) [ (nameToPath n, k) | (n, k) <- confirmed ]
             if null sameNames
-                then return (pairs1, pairs2)
+                then return (pairs1, pairs2, True)
                 else do
                     -- 冲突在两侧各有一条；转换后只让其中一侧发起记录即可
                     -- （'execute' 的 RecordAdd 同时记两端，两边都转会在 added 里留重复行）
@@ -485,7 +498,7 @@ verifySameSizeCandidates idx1 idx2 side1 side2 linkSet pairs1 pairs2 = do
                         pairs2'' = [ p | p@(fc, _) <- map (markRecordAdd sameSet) pairs2
                                        , not (Set.member (changeName fc) sameSet
                                               && Set.member (changeName fc) conflicts1S) ]
-                    return (pairs1'', pairs2'')
+                    return (pairs1'', pairs2'', True)
 
 
 
@@ -546,18 +559,17 @@ detectRenames
     -> [BS.ByteString]                               -- ^ 第一层目录链接（rename 边界）
     -> Set.Set BS.ByteString                         -- ^ 深层链接（不参与 rename 配对）
     -> [(FileChange, Maybe SyncAction)]
-    -> IO ([RenamePlan], [(FileChange, Maybe SyncAction)])
+    -> IO ([RenamePlan], [(FileChange, Maybe SyncAction)], Bool)
 detectRenames self other roots linkSet pairs
-    | null dels || null adds   = return ([], pairs)
+    | null dels || null adds   = return ([], pairs, False)
     | otherwise = do
         let delBySize = Map.fromListWith (++) [ (size fs, [(n, fs)]) | (n, fs) <- dels ]
             addBySize = Map.fromListWith (++) [ (size fs, [(n, fs)]) | (n, fs) <- adds ]
             common = Set.toList (Map.keysSet delBySize `Set.intersection` Map.keysSet addBySize)
         if null common
-            then return ([], pairs)
+            then return ([], pairs, False)
             else do
-                putStrLn "\n  Extra rename check ..."
-                hFlush stdout
+                -- 不在这里输出：调用方汇总两侧的命中个数（并把段落停一下）。
                 -- 哈希批量取：本地逐个读，远端一次 hashmany（N 次往返 → 1 次）。
                 let ds' = [ (n, fs) | sz <- common, (n, fs) <- Map.findWithDefault [] sz delBySize ]
                     as' = [ (n, fs) | sz <- common, (n, fs) <- Map.findWithDefault [] sz addBySize ]
@@ -567,7 +579,7 @@ detectRenames self other roots linkSet pairs
                 ensureHashes "rename check" (map (nameToPath . fst) as') ah
                 let plans = concat [ matchSize delBySize addBySize sz dh ah | sz <- common ]
                 if null plans
-                    then return ([], pairs)
+                    then return ([], pairs, True)
                     else do
                         let usedOld = Set.fromList (map rpOld plans)
                             usedNew = Set.fromList (map rpNew plans)
@@ -575,7 +587,7 @@ detectRenames self other roots linkSet pairs
                                 (Del fs _ _, Just Remove)    -> not (filename fs `Set.member` usedOld)
                                 (Added fs _ _, Just Receive) -> not (filename fs `Set.member` usedNew)
                                 _                            -> True
-                        return (plans, filter keep pairs)
+                        return (plans, filter keep pairs, True)
   where
     -- 路径属于哪个“顶层链接”。Nothing = 不经过链接的真实路径。
     -- rename 只在同一归属内配对：链接里的改名不会跨到真实目录，反之亦然。
@@ -1030,18 +1042,8 @@ hasUnresolved pairs1 pairs2 = any unresolved (pairs1 ++ pairs2)
 
 -- | 执行一侧的所有操作（文件/链接阶段共用，动作按 kind 区分）。
 --
---   顺序固定为：**先“纯纪录”的动作**（只写状态、不动文件内容），**再删除，
---   再改名，最后传输** —— 纯纪录是双方内容已经一致、只补状态的事，先落地它，
---   确认环节里出现过的东西就不会因为后面的动作而变卦。
---
---   **删除必须排在传输与改名之前**（用户 2026-12-14 定）：同一路径的形态可能变了，
---   “本端还留着一个旧文件、对端已经是同名目录下的内容”。不收掉旧占位，
---   传输就要先建那个同名的目录，必然撞 @EEXIST@：
---     实测：@subagents.v1.json@ 一端是文件（253 字节）、另一端已改成同名目录，
---     旧名与 @subagents.v1.json/legacy.json@ 内容相同，于是判为改名；
---     @rename@ 与建目录都因为旧文件占着那个名字而失败。
---   早先“删除放最后、保留补救机会”的取舍因此不成立：那假定删除与传输作用于
---   互不相干的路径，而这个前提在路径形态变化时不成立。
+--   顺序固定为：**del 记录、add 记录、MV、DEL 删除、ADD 传输**
+--   （与 'Ui.summaryGroupOrder' 的展示顺序一致）。
 --
 --   返回值 = **删除/链接动作真的落地了**；传输与改名失败会直接 'fatal'，
 --   停在出错位置，不会带着错误继续执行。
@@ -1062,20 +1064,25 @@ execute kind mTag self other pairs renames selfLinks otherLinks = do
                      | (Noop fs _ _, Just RecordAdd)     <- pairs ]
         recordDels = [ nameToPath (filename fs)
                      | (Del   fs _ _, Just RecordDelete)  <- pairs ]
-    unless (null recordAdds) $ do
-        putStrLn $ "\nRecording as added (" ++ show (length recordAdds) ++ ")..."
-        forM_ recordAdds $ \(relPath, isLink) -> do
-            putStrLn $ "  add " ++ relPath
-            appendEnd kind self  mTag RecAdd relPath isLink
-            appendEnd kind other mTag RecAdd relPath isLink
     unless (null recordDels) $ do
         putStrLn $ "\nRecording as deleted (" ++ show (length recordDels) ++ ")..."
         forM_ recordDels $ \relPath -> do
             putStrLn $ "  del " ++ relPath
             appendEnd kind self  mTag RecDelete relPath False
             appendEnd kind other mTag RecDelete relPath False
-    -- 删除先做：腾出被旧形态占着的名字（见函数头注释）。
-    -- 改名与接收命中的条目已被 'detectRenames' 从 pairs 里剔除，不会与这里重叠。
+    unless (null recordAdds) $ do
+        putStrLn $ "\nRecording as added (" ++ show (length recordAdds) ++ ")..."
+        forM_ recordAdds $ \(relPath, isLink) -> do
+            putStrLn $ "  add " ++ relPath
+            appendEnd kind self  mTag RecAdd relPath isLink
+            appendEnd kind other mTag RecAdd relPath isLink
+    okRenames <- if null renames
+        then return True
+        else do
+            putStrLn $ "\nMV (" ++ show (length renames) ++ "):"
+            and <$> forM renames (renameEnd kind self other mTag)
+    -- 删除排在改名之后、传输之前（与展示顺序 del / add / MV / DEL / ADD 一致）。
+    -- 改名与删除命中的条目已被 'detectRenames' 从 pairs 里剔除，不会与这里重叠。
     okRemoves <-
         if null removes
             then return True
@@ -1094,11 +1101,6 @@ execute kind mTag self other pairs renames selfLinks otherLinks = do
                         -- 没删成 → **不写记录**：留原样，下一轮才会重新发现这个分歧
                         else return ()
                     return ok)
-    okRenames <- if null renames
-        then return True
-        else do
-            putStrLn $ "\nMV (" ++ show (length renames) ++ "):"
-            and <$> forM renames (renameEnd kind self other mTag)
     okReceives <- if null receives
         then return True
         else do

@@ -197,10 +197,15 @@ SYNC PROCEDURE
          check: the BLAKE3 of each pair is compared. Equal ones are downgraded
          to record-only, with the older end's mtime aligned to the newer one;
          different ones keep their original verdict.
+         After the content and rename checks the counts are printed together
+         with the final action totals (MV included, zeros shown), then the run
+         pauses for any key before entering [6/6] (not with --dryrun). The
+         rename check always reports too: "MV: not needed" when there are no
+         candidates, otherwise "MV: 0" or the number matched.
 
      [6/6] Sync and record files ...
          Entered only when there is work. The final actions are listed group by
-         group in execution order (add / del / MV / ADD / DEL / conflicts),
+         group in execution order (del / add / MV / DEL / ADD / conflicts),
          skipping empty groups; each group is followed by its own count. After
          the middle groups the run waits on the same line for one key press (no
          Enter, not echoed); the last group does not pause and Total follows
@@ -209,9 +214,10 @@ SYNC PROCEDURE
          Ctrl-C aborts the whole sync at any point. After the last group Total
          is printed (non-zero items only), "Proceed? [y/N]" is asked once: y
          executes immediately, any other key (Enter included) aborts.
-         Order: deletions first, then renames, transfers last. Deletions come
-         first because the shape of a path may have changed (a file on one end,
-         a directory of the same name on the other): until the old placeholder is
+         Execution follows the same order as display: del record, add record,
+         MV rename, DEL delete, ADD transfer. Deletions come before transfers
+         because the shape of a path may have changed (a file on one end, a
+         directory of the same name on the other): until the old placeholder is
          removed, a transfer would have to create that same-named directory and
          hit EEXIST.
          If a local file that is about to be deleted and a file that is about
