@@ -1,5 +1,5 @@
 name:                hsbisync
-version:             0.8.0
+version:             0.8.1
 github:              "vincentaxhe/hsbisync"
 license:             MIT
 author:              "Vincent"
@@ -59,3 +59,5 @@ executables:
     #   +RTS -M<size>      给堆设上限（能传完 = 内存确实 O(1)）
     #   +RTS -c            压缩式 GC
     - -rtsopts
+    # 默认用全部硬件线程：多核哈希 worker 池靠它才能真正并行
+    - "-with-rtsopts=-N"

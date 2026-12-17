@@ -1,10 +1,14 @@
 module Write where
 
 import Fail (fatal)
-import Control.Exception (IOException, bracket, catch, mask, onException, try)
-import Control.Monad (when)
+import Control.Concurrent (forkIO, getNumCapabilities)
+import Control.Concurrent.MVar
+    ( modifyMVar, modifyMVar_, newEmptyMVar, newMVar, putMVar, readMVar, takeMVar )
+import Control.Exception (IOException, bracket, catch, finally, mask, onException, try)
+import Control.Monad (forM, when)
 import Data.Bits (shiftR, (.&.))
 import Data.Char (isSpace)
+import Data.List (sortOn)
 import Data.Word (Word8)
 import Foreign.C.Types (CSize(..))
 import Foreign.Marshal.Alloc (allocaBytes)
@@ -300,7 +304,67 @@ hashBytes bs = unsafePerformIO $ do
 hashFile :: FilePath -> IO String
 hashFile fp = bracket (openBinaryFile fp ReadMode) hClose $ \h -> do
     sz <- hFileSize h
-    fst <$> copyExactlyHash h Nothing sz
+    (hsh, n) <- copyExactlyHash h Nothing sz
+    -- 'pump' 吞掉读异常以保持传输帧对齐；文件哈希不允许这样：
+    -- 读不满（读错误 / 提前 EOF / 文件被截短）必须当失败上报，不能拿
+    -- 部分内容的哈希当完整文件的哈希。
+    when (n /= sz) $
+        ioError (userError ("hashFile: short read on " ++ fp
+                            ++ " (" ++ show n ++ "/" ++ show sz ++ " bytes)"))
+    return hsh
+
+-- | 并行计算一组文件的 BLAKE3，使用有界 worker 池。
+--
+--   * worker 数 = @min capabilities 文件数@（至少 1），由 RTS 的 @-N@ 决定
+--     实际可用 capability 数；固定池避免同时打开过多文件句柄。
+--   * 失败即中断：任一文件打开/读取失败，立即停止派发新任务，等在飞任务
+--     结束后返回第一个失败（输入下标 + 异常）。调用方必须中止，不能把
+--     “拿不到哈希”当成“内容不同”。
+--   * 全部成功时返回与输入同序、等长的哈希列表。
+hashFiles :: [FilePath] -> IO (Either (Int, IOException) [String])
+hashFiles files
+    | null files = return (Right [])
+    | otherwise = do
+        caps <- getNumCapabilities
+        let n = max 1 (min caps (length files))
+        queue   <- newMVar (zip [0 :: Int ..] files)
+        results <- newMVar []
+        failure <- newMVar Nothing
+        workers <- forM [1 .. n] $ \_ -> do
+            done <- newEmptyMVar
+            _ <- forkIO $ do
+                let loop = do
+                        mFail <- readMVar failure
+                        case mFail of
+                            Just _  -> return ()
+                            Nothing -> do
+                                mTask <- modifyMVar queue $ \q -> case q of
+                                    []            -> return ([], Nothing)
+                                    (i, f) : rest -> return (rest, Just (i, f))
+                                case mTask of
+                                    Nothing -> return ()
+                                    Just (i, f) -> do
+                                        r <- try (hashFile f) :: IO (Either IOException String)
+                                        case r of
+                                            Right h -> do
+                                                modifyMVar_ results (return . ((i, h) :))
+                                                loop
+                                            Left e -> do
+                                                modifyMVar_ failure $ \cur ->
+                                                    return $ case cur of
+                                                        Nothing -> Just (i, e)
+                                                        Just _  -> cur
+                                                -- 清空队列，让其它 worker 不再领取新任务
+                                                modifyMVar_ queue (return . const [])
+                loop `finally` putMVar done ()
+            return done
+        mapM_ takeMVar workers
+        mfail <- readMVar failure
+        case mfail of
+            Just (i, e) -> return (Left (i, e))
+            Nothing -> do
+                rs <- takeMVar results
+                return (Right (map snd (sortOn fst rs)))
 
 -- | 只把 mtime（与 atime）设成给定秒数：不动内容、不动 mode。
 --

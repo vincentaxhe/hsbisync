@@ -5,7 +5,7 @@ cabal-version: 1.12
 -- see: https://github.com/sol/hpack
 
 name:           hsbisync
-version:        0.8.0
+version:        0.8.1
 description:    A bidirectional file sync tool written in Haskell
 homepage:       https://github.com/vincentaxhe/hsbisync#readme
 bug-reports:    https://github.com/vincentaxhe/hsbisync/issues
@@ -38,7 +38,7 @@ executable hsbisync
       Paths_hsbisync
   hs-source-dirs:
       ./
-  ghc-options: -Wall -O2 -threaded -rtsopts
+  ghc-options: -Wall -O2 -threaded -rtsopts -with-rtsopts=-N
   cc-options: -O3 -DBLAKE3_NO_AVX512 -DBLAKE3_USE_NEON=0
   include-dirs:
       cbits

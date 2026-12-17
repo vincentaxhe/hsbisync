@@ -39,7 +39,7 @@ import Sync (sync, SyncAction(..), resolveConflicts)
 import Write
     ( HelperHandle(..), call, readMsg, sendMsg, hGetExactly
     , writeLinkVerified, readLinkContent
-    , hashBytes, hashFile, removeFileSafe, removeLinkSafe, getIgnoreRemote, setMtimeOnly
+    , hashBytes, hashFiles, removeFileSafe, removeLinkSafe, getIgnoreRemote, setMtimeOnly
     , writeRepoFile
     , copyFileStream, copyExactly, copyExactlyHash, discardExactly, padZeros
     , openTargetTemp, commitReceived, removeQuietly, renameFileVerified
@@ -670,15 +670,14 @@ renameSide (Rmt hh) from to md mt = do
 
 -- | 批量取某一端一批文件的内容 BLAKE3。
 --
---   本地逐个读（没有往返）；远端一次 @hashmany@ 请求 —— 把 N 次往返压成 1 次。
---   读不到的路径不在结果里，调用方按“拿不到哈希”处理。
+--   本地用有界 worker 池并行读（没有往返）；远端一次 @hashmany@ 请求 ——
+--   把 N 次往返压成 1 次。任一路径哈希失败即 fatal（不允许降级为“不同”）。
 hashSideContents :: Side -> [FilePath] -> IO (Map.Map FilePath String)
-hashSideContents (Lcl root) paths =
-    Map.fromList <$> forM paths (\p -> do
-        r <- try (hashFile (root </> p)) :: IO (Either IOException String)
-        case r of
-            Left e  -> fatal ("cannot hash " ++ (root </> p) ++ ": " ++ show e)
-            Right h -> return (p, h))
+hashSideContents (Lcl root) paths = do
+    rs <- hashFiles (map (root </>) paths)
+    case rs of
+        Left (i, e) -> fatal ("cannot hash " ++ (root </> (paths !! i)) ++ ": " ++ show e)
+        Right hs    -> return $ Map.fromList (zip paths hs)
 
 hashSideContents (Rmt hh) paths = do
     res <- call hh (Msg.cmd "hashmany" [ ("kind",  kindName FileKind)

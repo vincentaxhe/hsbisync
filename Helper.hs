@@ -31,7 +31,7 @@ import State
 import Write
     ( writeLinkVerified, readLinkContent
     , removeLinkSafe, removeFileSafe, writeRepoFile, readRepoLines, setMtimeOnly, renameFileVerified
-    , hGetExactly, hashBytes, hashFile
+    , hGetExactly, hashBytes, hashFile, hashFiles
     , copyExactlyHash, padZeros, openTargetTemp, commitReceived, removeQuietly
     )
 import qualified Msg
@@ -275,32 +275,35 @@ cmdHash root _mTag kind path = case kind of
 --   @{"ok":true,"hashes":[{"路径":"…"},…]}@（保序）。
 --
 --   一次往返算一批哈希（内容校验 / 重命名检测用）。
---   **逐个顺序读**；读不到的路径不出现在结果里，主控按“拿不到哈希”处理。
+--   文件走有界 worker 池并行读；链接内容很短，逐个哈希。
+--   任一读不到就中止整批：不能缺项返回，否则主控会把“未知”当成
+--   “内容不同”，退化成删除 + 传输。
 cmdHashMany :: FilePath -> StateKind -> Msg.Value -> IO ()
 cmdHashMany root kind req =
     case Msg.field "paths" req >>= Msg.asArr of
         Nothing -> replyErr "hashmany: missing paths"
-        Just xs -> go paths []
-          where
-            paths = [ T.unpack (T.decodeUtf8With TEE.lenientDecode b)
-                    | x <- xs, Just b <- [Msg.asStr x] ]
-            go [] acc =
-                replyOk [ ("hashes", Msg.arr
-                    (reverse [ Msg.obj [(p, Msg.str h)] | (p, h) <- acc ])) ]
-            go (p : ps) acc = do
-                mh <- hashOne p
-                case mh of
-                    -- 读不到就中止整批：不能缺项返回，否则主控会把“未知”
-                    -- 当成“内容不同”，退化成删除 + 传输。
-                    Nothing -> replyErr ("hashmany: cannot hash " ++ p)
-                    Just h  -> go ps ((p, h) : acc)
-            hashOne p = case kind of
+        Just xs -> do
+            let paths = [ T.unpack (T.decodeUtf8With TEE.lenientDecode b)
+                        | x <- xs, Just b <- [Msg.asStr x] ]
+            case kind of
                 LinkKind -> do
-                    r <- try (linkContent root p) :: IO (Either IOException BS.ByteString)
-                    return $ fmap hashBytes (either (const Nothing) Just r)
+                    mhs <- mapM hashLink paths
+                    case [ p | (p, Nothing) <- zip paths mhs ] of
+                        (p : _) -> replyErr ("hashmany: cannot hash " ++ p)
+                        []      -> replyOk [ ("hashes", Msg.arr
+                                        [ Msg.obj [(p, Msg.str h)]
+                                        | (p, Just h) <- zip paths mhs ]) ]
                 FileKind -> do
-                    r <- try (hashFile (root </> p))
-                    return $ either (const Nothing) Just (r :: Either IOException String)
+                    rs <- hashFiles (map (root </>) paths)
+                    case rs of
+                        Left (i, _) -> replyErr ("hashmany: cannot hash " ++ (paths !! i))
+                        Right hs    -> replyOk [ ("hashes", Msg.arr
+                                        [ Msg.obj [(p, Msg.str h)]
+                                        | (p, h) <- zip paths hs ]) ]
+  where
+    hashLink p = do
+        r <- try (linkContent root p) :: IO (Either IOException BS.ByteString)
+        return $ fmap hashBytes (either (const Nothing) Just r)
 
 -- ============================================================================
 -- SEND：{"ok":true,"size":N} + N 字节裸数据 + {"ok":true,"hash":…}
